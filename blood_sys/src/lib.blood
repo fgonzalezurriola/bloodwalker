@@ -1,0 +1,160 @@
+namespace blood_sys
+
+/// The C half, in `csrc/bw_sqlite.c`. Provide it at the root; everything else goes through `Db`.
+pub shareable extern service Sqlite {
+    priv fn open(path: [u8], mut db: u64) -> i32 = "bw_sq_open"
+    priv fn close(db: u64) -> i32 = "bw_sq_close"
+    priv fn is_idle(db: u64) -> i32 = "bw_sq_is_idle"
+    priv fn prepare(db: u64, sql: [u8], mut stmt: u64) -> i32 = "bw_sq_prepare"
+    priv fn step(stmt: u64) -> i32 = "bw_sq_step"
+    priv fn column_count(stmt: u64) -> i32 = "bw_sq_column_count"
+    priv fn text_len(stmt: u64, col: i32, mut n: i64) -> i32 = "bw_sq_text_len"
+    priv fn text_copy(stmt: u64, col: i32, mut buf: [u8]) -> i32 = "bw_sq_text_copy"
+    priv fn finalize(stmt: u64) = "bw_sq_finalize"
+}
+
+const SQLITE_ROW: i32 = 100
+const SQLITE_DONE: i32 = 101
+const SQLITE_TOOBIG: i32 = 18
+pub const SQLITE_BUSY: i32 = 5
+pub const SQLITE_CANTOPEN: i32 = 14
+/// The statement asked for something other than reading.
+pub const SQLITE_AUTH: i32 = 23
+/// The connection or the statement could have written.
+pub const NOT_READ_ONLY: i32 = 10001
+pub const BAD_PATH: i32 = 10002
+/// A query returned more text than its caller allows.
+pub const TOO_MANY_BYTES: i32 = 10004
+/// A query returned more rows or cells than its caller allows.
+pub const TOO_MANY_ROWS: i32 = 10005
+/// A transaction was still open after a query.
+pub const OPEN_TRANSACTION: i32 = 10006
+/// Two rows of one query had different columns.
+pub const COLUMNS_CHANGED: i32 = 10007
+
+/// A failed call: SQLite's own extended result code, or one of the codes above 10000 here.
+@derive(Copy, Eq, Show)
+pub struct SqliteError { pub code: i32 }
+
+/// The code without its extended part, such as `SQLITE_BUSY` for `SQLITE_BUSY_SNAPSHOT`.
+pub fn SqliteError.primary(e: SqliteError) -> i32 { if e.code > 10000 { e.code } else { e.code & 0xFF } }
+
+priv fn check(code: i32) fails { SqliteError } {
+    if code != 0 { fail SqliteError { code } }
+}
+
+/// One read-only connection. It holds no transaction between calls. Give it back with `close`.
+pub linear struct Db { priv handle: u64 }
+
+/// Opens the database at the absolute `path`, which is never read as a URI.
+pub fn Db.open(path: str) -> Db needs { Sqlite } fails { SqliteError } {
+    let handle: u64 = 0
+    check(Sqlite.open(path, mut handle))?
+    Db { handle }
+}
+
+pub fn Db.close(move db: Db) needs { Sqlite } {
+    let Db { handle } = move db
+    // Every statement ends inside `query`, so this cannot be busy.
+    let _ = Sqlite.close(handle)
+}
+
+/// A finished query's rows, copied out of SQLite.
+pub struct Rows {
+    priv text: std.bytes.Bytes
+    /// Where each cell ends in `text`, row by row.
+    priv ends: Vec<u64>
+    priv nulls: Vec<bool>
+    /// 0 until there is a row.
+    priv columns: u64
+}
+
+pub fn Rows.len(r: Rows) -> u64 { if r.columns == 0 { 0 } else { r.ends.len() / r.columns } }
+
+/// One cell as text, with U+FFFD for bytes that are not UTF-8. `.None` is SQL NULL.
+pub fn Rows.text(r: Rows, row: u64, column: u64) -> Option<str> requires column < r.columns {
+    let i = row * r.columns + column
+    if r.nulls[i] { return .None }
+    let from: u64 = if i == 0 { 0 } else { r.ends[i - 1] }
+    .Some(std.text.from_utf8_lossy(r.text.view_range(from, r.ends[i])))
+}
+
+/// The most a query may return. One past any of these fails it, before the excess is copied.
+@derive(Copy)
+pub struct Limits {
+    pub rows: u64
+    pub cells: u64
+    /// Text in a single cell.
+    pub cell_bytes: u64
+    /// All text, plus `CELL_OVERHEAD` for each cell.
+    pub total_bytes: u64
+}
+
+/// What `Rows` keeps for a cell besides its text: an end and a NULL flag.
+pub const CELL_OVERHEAD: u64 = 9
+
+/// Runs one read-only statement to its end and copies every row, within `limits`.
+/// The read transaction ends before this returns, whether or not it fails. After
+/// `OPEN_TRANSACTION` the connection must be closed.
+pub fn Db.query(db: Db, sql: str, limits: Limits) -> Rows needs { Sqlite } fails { SqliteError } {
+    let done = try read_rows(db.handle, sql, limits)
+    if Sqlite.is_idle(db.handle) == 0 { fail SqliteError { code: OPEN_TRANSACTION } }
+    match move done {
+        .Ok(rows) => rows
+        .Err(e) => fail e
+    }
+}
+
+priv fn read_rows(db: u64, sql: str, limits: Limits) -> Rows needs { Sqlite } fails { SqliteError } {
+    let stmt: u64 = 0
+    check(Sqlite.prepare(db, sql, mut stmt))?
+    defer Sqlite.finalize(stmt)
+    let rows = Rows { text: std.bytes.Bytes.new(), ends: [], nulls: [], columns: 0 }
+    let count: u64 = 0
+    loop {
+        let code = Sqlite.step(stmt)
+        if code == SQLITE_DONE { return rows }
+        if code != SQLITE_ROW { fail SqliteError { code } }
+        // Only now is the count that of the statement which is running.
+        let columns = Sqlite.column_count(stmt).to_u64()
+        if count == 0 { rows.columns = columns }
+        if columns == 0 || columns != rows.columns { fail SqliteError { code: COLUMNS_CHANGED } }
+        count += 1
+        if count > limits.rows || rows.ends.len() + columns > limits.cells { fail SqliteError { code: TOO_MANY_ROWS } }
+        for col in 0..columns { copy_cell(stmt, col.to_i32(), limits, mut rows)? }
+    }
+}
+
+priv fn copy_cell(stmt: u64, col: i32, limits: Limits, mut rows: Rows) needs { Sqlite } fails { SqliteError } {
+    let n: i64 = 0
+    check(Sqlite.text_len(stmt, col, mut n))?
+    let len: u64 = if n > 0 { n.to_u64() } else { 0 }
+    let from = rows.text.len()
+    let to = from + len
+    let overhead = (rows.ends.len() + 1) * CELL_OVERHEAD
+    if len > limits.cell_bytes || to + overhead > limits.total_bytes { fail SqliteError { code: TOO_MANY_BYTES } }
+    if len > 0 {
+        rows.text.resize(to, 0)
+        let into: [u8] = rows.text.slice_mut(from, to)
+        check(Sqlite.text_copy(stmt, col, mut into))?
+    }
+    rows.ends.push(to)
+    rows.nulls.push(n < 0)
+}
+
+/// `PRAGMA data_version`: it changes when another connection has committed since this
+/// connection last looked. Only values from the same connection compare.
+pub fn Db.data_version(db: Db) -> i64 needs { Sqlite } fails { SqliteError } {
+    let rows = db.query("PRAGMA data_version", Limits { rows: 1, cells: 1, cell_bytes: 32, total_bytes: 64 })?
+    let text = if rows.len() == 1 { rows.text(0, 0) ?? "" } else { "" }
+    std.num.parse_i64(text) catch { _ => fail SqliteError { code: SQLITE_ROW } }
+}
+
+/// More columns than SQLite can be built to allow, each described by six cells.
+const TABLE_INFO_LIMITS: Limits = Limits { rows: 32767, cells: 196602, cell_bytes: 65536, total_bytes: 4194304 }
+
+/// The column names of `table`, empty when there is no such table.
+pub fn Db.columns_of(db: Db, table: str) -> Vec<str> needs { Sqlite } fails { SqliteError } {
+    let rows = db.query("PRAGMA table_info('${table.replace("'", "''")}')", TABLE_INFO_LIMITS)?
+    [rows.text(i, 1) ?? "" for i in 0..rows.len()]
+}

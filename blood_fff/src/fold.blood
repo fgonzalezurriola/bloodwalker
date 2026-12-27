@@ -1,0 +1,459 @@
+namespace blood_fff
+
+/// The unit begins a word in the original text.
+pub const WORD_START: u8 = 1
+/// The unit begins a camelCase hump or a digit run in the original text.
+pub const CAMEL_START: u8 = 2
+
+/// One decoded scalar value and the bytes it took.
+@derive(Copy, Eq)
+pub struct Scalar {
+    pub cp: u32
+    pub len: u64
+}
+
+/// One folded scalar, with the half-open byte span of the original text it came from.
+@derive(Copy, Eq)
+pub struct FoldUnit {
+    pub ch: u32
+    pub orig_start: u32
+    pub orig_end: u32
+    pub flags: u8
+}
+
+const REPLACEMENT: u32 = 0xFFFD
+
+/// Decodes the scalar at `at`. An ill-formed sequence reads as U+FFFD and takes one byte.
+@overflow(wrap)
+pub fn decode_scalar(bytes: [u8], at: u64) -> Scalar requires at < bytes.len() {
+    let bad = Scalar { cp: REPLACEMENT, len: 1 }
+    let lead = bytes[at].to_u32()
+    if lead < 0x80 { return Scalar { cp: lead, len: 1 } }
+    if lead < 0xC2 || lead > 0xF4 { return bad }
+    let len: u64 = if lead < 0xE0 { 2 } else if lead < 0xF0 { 3 } else { 4 }
+    if at + len > bytes.len() { return bad }
+    let cp: u32 = if len == 2 { lead & 0x1F } else if len == 3 { lead & 0x0F } else { lead & 0x07 }
+    for i in 1..len {
+        let b = bytes[at + i].to_u32()
+        if b & 0xC0 != 0x80 { return bad }
+        cp = (cp << 6) | (b & 0x3F)
+    }
+    let overlong = (len == 3 && cp < 0x800) || (len == 4 && cp < 0x10000)
+    if overlong || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) { return bad }
+    Scalar { cp, len }
+}
+
+/// Whether `cp` is one of the combining diacritical marks U+0300..U+036F.
+@inline
+pub fn is_combining_mark(cp: u32) -> bool { cp >= 0x300 && cp <= 0x36F }
+
+/// What a scalar means for word and camelCase boundaries.
+@derive(Copy, Eq)
+enum Shape { Gap, Lower, Upper, Digit, Other }
+
+priv fn is_upper(cp: u32) -> bool {
+    if cp < 0x80 { return cp >= 'A' && cp <= 'Z' }
+    if cp >= 0xC0 && cp <= 0xDE { return cp != 0xD7 }
+    if cp < 0x100 { return false }
+    if cp <= 0x137 || (cp >= 0x14A && cp <= 0x177) { return cp % 2 == 0 }
+    if (cp >= 0x139 && cp <= 0x148) || (cp >= 0x179 && cp <= 0x17E) { return cp % 2 == 1 }
+    cp == 0x178 || cp == 0x218 || cp == 0x21A || cp == 0x1E9E
+}
+
+priv fn is_lower(cp: u32) -> bool {
+    if cp < 0x80 { return cp >= 'a' && cp <= 'z' }
+    if cp >= 0xDF && cp <= 0xFF { return cp != 0xF7 }
+    (cp >= 0x100 && cp <= 0x17F && !is_upper(cp)) || cp == 0x219 || cp == 0x21B
+}
+
+priv fn shape_of(cp: u32) -> Shape {
+    if cp >= '0' && cp <= '9' { return .Digit }
+    if is_lower(cp) { return .Lower }
+    if is_upper(cp) { return .Upper }
+    if cp < 0x80 { return .Gap }
+    if std.text.Char.check(cp) is .Some(c) && std.text.is_alphanumeric(c) { return .Other }
+    .Gap
+}
+
+priv fn is_space(cp: u32) -> bool {
+    if cp < 0x80 { return cp == ' ' || (cp >= 9 && cp <= 13) }
+    if std.text.Char.check(cp) is .Some(c) { std.text.is_whitespace(c) } else { false }
+}
+
+/// The base letters of a folded scalar; `second` is 0 when there is only one.
+@derive(Copy)
+struct Folded { first: u32, second: u32 = 0 }
+
+const LATIN1: [u8; 32] = b"aaaaaaaceeeeiiiidnooooo*ouuuuyts"
+const LATIN_EXT_A: [u8; 128] = b"aaaaaaccccccccddddeeeeeeeeeegggggggghhhhiiiiiiiiiiiijjkkkllllllllllnnnnnnnnnoooooooorrrrrrssssssssttttttuuuuuuuuuuuuwwyyyzzzzzzs"
+
+/// Folds case and diacritics of ASCII, Latin-1 and Latin Extended-A. Other scalars stay as they are.
+priv fn fold_scalar(cp: u32) -> Folded {
+    if cp < 0x80 {
+        if cp >= 'A' && cp <= 'Z' { return Folded { first: cp + 32 } }
+        return Folded { first: if cp == ' ' || (cp >= 9 && cp <= 13) { ' ' } else { cp } }
+    }
+    if cp >= 0xC0 && cp <= 0xFF {
+        return match cp {
+            0xD7 | 0xF7 => Folded { first: cp }
+            0xC6 | 0xE6 => Folded { first: 'a', second: 'e' }
+            0xDE | 0xFE => Folded { first: 't', second: 'h' }
+            0xDF => Folded { first: 's', second: 's' }
+            0xFF => Folded { first: 'y' }
+            _ => Folded { first: LATIN1[(cp % 32).to_u64()].to_u32() }
+        }
+    }
+    if cp >= 0x100 && cp <= 0x17F {
+        return match cp {
+            0x132 | 0x133 => Folded { first: 'i', second: 'j' }
+            0x152 | 0x153 => Folded { first: 'o', second: 'e' }
+            _ => Folded { first: LATIN_EXT_A[(cp - 0x100).to_u64()].to_u32() }
+        }
+    }
+    match cp {
+        0x218 | 0x219 => Folded { first: 's' }
+        0x21A | 0x21B => Folded { first: 't' }
+        0x1E9E => Folded { first: 's', second: 's' }
+        _ => Folded { first: if is_space(cp) { ' ' } else { cp } }
+    }
+}
+
+/// Appends the folded units of `text` to `out`, stopping before `out` grows by more than
+/// `max_units`. Boundary flags come from the original scalars, before folding.
+pub fn fold_into(text: str, max_units: u64, mut out: Vec<FoldUnit>) { fold(text, max_units, false, mut out) }
+
+/// Like `fold_into`, leaving out leading spaces and all but the first of each run, so that
+/// spaces do not use up `max_units`.
+pub fn fold_words_into(text: str, max_units: u64, mut out: Vec<FoldUnit>) { fold(text, max_units, true, mut out) }
+
+@overflow(wrap)
+priv fn fold(text: str, max_units: u64, squeeze: bool, mut out: Vec<FoldUnit>) {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let limit = std.num.min(n, std.u32.MAX.to_u64() - 4)
+    let base = out.len()
+    let cap_end = base + max_units
+    // Units of the scalar a combining mark would attach to.
+    let cluster = base
+    let before: Shape = .Gap
+    let at: u64 = 0
+    while at < limit {
+        let b = bytes[at]
+        if b < 0x80 {
+            let start = at.to_u32()
+            at += 1
+            let end = at.to_u32()
+            let ch: u32 = b.to_u32()
+            let fl: u8 = 0
+            if b >= 'a' && b <= 'z' {
+                if before == .Gap { fl = WORD_START }
+                before = .Lower
+            } else if b == ' ' {
+                before = .Gap
+                if squeeze && (out.len() == base || out[out.len() - 1].ch == ' ') { cluster = out.len(); continue }
+            } else if b >= 'A' && b <= 'Z' {
+                if before == .Gap {
+                    fl = WORD_START
+                } else if before == .Lower || before == .Digit {
+                    fl = CAMEL_START
+                } else if before == .Upper && at < n {
+                    let nb = bytes[at]
+                    if nb < 0x80 {
+                        if nb >= 'a' && nb <= 'z' { fl = CAMEL_START }
+                    } else if next_shape(bytes, at) == .Lower {
+                        fl = CAMEL_START
+                    }
+                }
+                before = .Upper
+                ch = ch + 32
+            } else if b >= '0' && b <= '9' {
+                if before == .Gap {
+                    fl = WORD_START
+                } else if before == .Lower || before == .Upper {
+                    fl = CAMEL_START
+                }
+                before = .Digit
+            } else {
+                before = .Gap
+                if b >= 9 && b <= 13 {
+                    ch = ' '
+                    if squeeze && (out.len() == base || out[out.len() - 1].ch == ' ') { cluster = out.len(); continue }
+                }
+            }
+            if out.len() >= cap_end { return }
+            cluster = out.len()
+            out.push(FoldUnit { ch, orig_start: start, orig_end: end, flags: fl })
+            continue
+        }
+        let s = decode_scalar(bytes, at)
+        let start = at.to_u32()
+        at += s.len
+        let end = at.to_u32()
+        if is_combining_mark(s.cp) {
+            for i in cluster..out.len() { out[i].orig_end = end }
+            continue
+        }
+        let shape = shape_of(s.cp)
+        let flags: u8 = 0
+        if shape != .Gap && before == .Gap { flags = flags | WORD_START }
+        let hump = match shape {
+            .Upper => before == .Lower || before == .Digit || (before == .Upper && next_shape(bytes, at) == .Lower)
+            .Digit => before == .Lower || before == .Upper
+            _ => false
+        }
+        if hump { flags = flags | CAMEL_START }
+        before = shape
+        let f = fold_scalar(s.cp)
+        if squeeze && f.first == ' ' && (out.len() == base || out[out.len() - 1].ch == ' ') { cluster = out.len(); continue }
+        let width: u64 = if f.second != 0 { 2 } else { 1 }
+        if out.len() + width > cap_end { return }
+        cluster = out.len()
+        out.push(FoldUnit { ch: f.first, orig_start: start, orig_end: end, flags })
+        if f.second != 0 { out.push(FoldUnit { ch: f.second, orig_start: start, orig_end: end, flags: 0 }) }
+    }
+}
+
+/// Result of folding one corpus field directly into compact `u8` or wide `u32` arenas.
+@derive(Copy)
+struct FoldedField {
+    field: FieldRef
+    first_ch: u32
+}
+
+/// Folds `text` straight into the corpus's compact `u8` arrays; promotes this field into the
+/// `u32` wide arrays only if a folded scalar >= 0x100 is encountered.
+@overflow(wrap)
+priv fn fold_field_into(
+    text: str, max_units: u64,
+    mut chars_u8: Vec<u8>, mut flags_u8: Vec<u8>,
+    mut chars_u32: Vec<u32>, mut flags_u32: Vec<u8>,
+) -> FoldedField {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let limit = std.num.min(n, std.u32.MAX.to_u64() - 4)
+    let base = chars_u8.len()
+    let cap_end = base + max_units
+    let before: Shape = .Gap
+    let mask: u64 = 0
+    let at: u64 = 0
+    while at < limit {
+        let b = bytes[at]
+        if b < 0x80 {
+            at += 1
+            if chars_u8.len() >= cap_end { break }
+            if b >= 'a' && b <= 'z' {
+                let fl: u8 = if before == .Gap { WORD_START } else { 0 }
+                before = .Lower
+                chars_u8.push(b)
+                flags_u8.push(fl)
+                mask = mask | (1u64 << (b - 'a').to_u64())
+            } else if b == ' ' {
+                before = .Gap
+                chars_u8.push(32)
+                flags_u8.push(0)
+                mask = mask | SPACE_BIT
+            } else if b >= 'A' && b <= 'Z' {
+                let fl: u8 = 0
+                if before == .Gap {
+                    fl = WORD_START
+                } else if before == .Lower || before == .Digit {
+                    fl = CAMEL_START
+                } else if before == .Upper && at < n {
+                    let nb = bytes[at]
+                    if nb < 0x80 {
+                        if nb >= 'a' && nb <= 'z' { fl = CAMEL_START }
+                    } else if next_shape(bytes, at) == .Lower {
+                        fl = CAMEL_START
+                    }
+                }
+                before = .Upper
+                chars_u8.push(b + 32)
+                flags_u8.push(fl)
+                mask = mask | (1u64 << (b - 'A').to_u64())
+            } else if b >= '0' && b <= '9' {
+                let fl: u8 = if before == .Gap {
+                    WORD_START
+                } else if before == .Lower || before == .Upper {
+                    CAMEL_START
+                } else {
+                    0
+                }
+                before = .Digit
+                chars_u8.push(b)
+                flags_u8.push(fl)
+                mask = mask | (1u64 << ((b - '0').to_u64() + 26))
+            } else {
+                before = .Gap
+                let ch: u8 = if b >= 9 && b <= 13 { 32 } else { b }
+                chars_u8.push(ch)
+                flags_u8.push(0)
+                mask = mask | index_mask_bit(ch.to_u32())
+            }
+            continue
+        }
+        let s = decode_scalar(bytes, at)
+        at += s.len
+        if is_combining_mark(s.cp) { continue }
+        let shape = shape_of(s.cp)
+        let fl: u8 = 0
+        if shape != .Gap && before == .Gap { fl = fl | WORD_START }
+        let hump = match shape {
+            .Upper => before == .Lower || before == .Digit || (before == .Upper && next_shape(bytes, at) == .Lower)
+            .Digit => before == .Lower || before == .Upper
+            _ => false
+        }
+        if hump { fl = fl | CAMEL_START }
+        before = shape
+        let f = fold_scalar(s.cp)
+        let width: u64 = if f.second != 0 { 2 } else { 1 }
+        if chars_u8.len() + width > cap_end { break }
+        if f.first >= 0x100 {
+            return fold_field_promote_wide(
+                bytes, limit, at, before, mask, f.first, fl, base, max_units,
+                mut chars_u8, mut flags_u8, mut chars_u32, mut flags_u32,
+            )
+        }
+        chars_u8.push(f.first.to_u8())
+        flags_u8.push(fl)
+        mask = mask | index_mask_bit(f.first)
+        if f.second != 0 {
+            chars_u8.push(f.second.to_u8())
+            flags_u8.push(0)
+            mask = mask | index_mask_bit(f.second)
+        }
+    }
+    let len = chars_u8.len() - base
+    let first_ch: u32 = if len > 0 { chars_u8[base].to_u32() } else { 0 }
+    FoldedField { field: FieldRef { mask, from: base.to_u32(), len_wide: len.to_u32() }, first_ch }
+}
+
+/// Promotes the current field from `chars_u8` into `chars_u32` and finishes folding its tail.
+@cold
+@overflow(wrap)
+priv fn fold_field_promote_wide(
+    bytes: [u8], limit: u64, start_at: u64, start_before: Shape, start_mask: u64,
+    first_wide: u32, first_wide_fl: u8, base_u8: u64, max_units: u64,
+    mut chars_u8: Vec<u8>, mut flags_u8: Vec<u8>,
+    mut chars_u32: Vec<u32>, mut flags_u32: Vec<u8>,
+) -> FoldedField {
+    let base_u32 = chars_u32.len()
+    let cap_end = base_u32 + max_units
+    for j in base_u8..chars_u8.len() {
+        chars_u32.push(chars_u8[j].to_u32())
+        flags_u32.push(flags_u8[j])
+    }
+    chars_u8.truncate(base_u8)
+    flags_u8.truncate(base_u8)
+
+    chars_u32.push(first_wide)
+    flags_u32.push(first_wide_fl)
+    let mask = start_mask | index_mask_bit(first_wide)
+    let before = start_before
+    let at = start_at
+    while at < limit {
+        let s = decode_scalar(bytes, at)
+        at += s.len
+        if is_combining_mark(s.cp) { continue }
+        let shape = shape_of(s.cp)
+        let fl: u8 = 0
+        if shape != .Gap && before == .Gap { fl = fl | WORD_START }
+        let hump = match shape {
+            .Upper => before == .Lower || before == .Digit || (before == .Upper && next_shape(bytes, at) == .Lower)
+            .Digit => before == .Lower || before == .Upper
+            _ => false
+        }
+        if hump { fl = fl | CAMEL_START }
+        before = shape
+        let f = fold_scalar(s.cp)
+        let width: u64 = if f.second != 0 { 2 } else { 1 }
+        if chars_u32.len() + width > cap_end { break }
+        chars_u32.push(f.first)
+        flags_u32.push(fl)
+        mask = mask | index_mask_bit(f.first)
+        if f.second != 0 {
+            chars_u32.push(f.second)
+            flags_u32.push(0)
+            mask = mask | index_mask_bit(f.second)
+        }
+    }
+    let len = chars_u32.len() - base_u32
+    let first_ch: u32 = if len > 0 { chars_u32[base_u32] } else { 0 }
+    FoldedField { field: FieldRef { mask, from: base_u32.to_u32(), len_wide: len.to_u32() | WIDE_FLAG }, first_ch }
+}
+
+/// The shape of the next scalar at or after `from` that is not a combining mark.
+priv fn next_shape(bytes: [u8], from: u64) -> Shape {
+    let at = from
+    while at < bytes.len() {
+        let s = decode_scalar(bytes, at)
+        if !is_combining_mark(s.cp) { return shape_of(s.cp) }
+        at += s.len
+    }
+    .Gap
+}
+
+/// Bit 48 in internal masks marks ASCII space (used in phrase queries and unique-bit checks).
+const SPACE_BIT: u64 = 1u64 << 48
+
+/// The presence bit of a folded scalar: `a-z` 0..25, `0-9` 26..35, punctuation 36..47, else none.
+@inline
+pub fn mask_bit(ch: u32) -> u64 {
+    let bit: u64 = if ch >= 'a' && ch <= 'z' {
+        (ch - 'a').to_u64()
+    } else if ch >= '0' && ch <= '9' {
+        (ch - '0').to_u64() + 26
+    } else {
+        match ch {
+            '-' => 36
+            '_' => 37
+            '.' => 38
+            '/' => 39
+            ':' => 40
+            '@' => 41
+            '#' => 42
+            '+' => 43
+            '(' => 44
+            ')' => 45
+            ',' => 46
+            '\'' => 47
+            _ => 64
+        }
+    }
+    if bit < 64 { 1 << bit } else { 0 }
+}
+
+/// Internal prefilter bit: bits 0..47 match `mask_bit`, bit 48 is `' '`, and bits 49..63 are a
+/// 15-bit bloom hash reserved strictly for non-ASCII folded scalars (`ch >= 0x80`).
+@inline
+@overflow(wrap)
+priv fn index_mask_bit(ch: u32) -> u64 {
+    if ch < 0x80 {
+        if ch >= 'a' && ch <= 'z' { return 1u64 << (ch - 'a').to_u64() }
+        if ch == ' ' { return SPACE_BIT }
+        if ch >= '0' && ch <= '9' { return 1u64 << ((ch - '0').to_u64() + 26) }
+        let bit: u64 = match ch {
+            '-' => 36
+            '_' => 37
+            '.' => 38
+            '/' => 39
+            ':' => 40
+            '@' => 41
+            '#' => 42
+            '+' => 43
+            '(' => 44
+            ')' => 45
+            ',' => 46
+            '\'' => 47
+            _ => 64
+        }
+        return if bit < 64 { 1u64 << bit } else { 0 }
+    }
+    let h = ((ch ^ (ch >> 4) ^ (ch >> 9)) % 15).to_u64()
+    1u64 << (49 + h)
+}
+
+/// Whether `index_mask_bit(ch)` uniquely identifies `ch` (no other folded scalar sets that bit).
+@inline
+priv fn is_unique_mask_bit(ch: u32) -> bool {
+    ch < 0x80 && index_mask_bit(ch) != 0
+}

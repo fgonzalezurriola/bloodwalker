@@ -1,0 +1,151 @@
+namespace bloodwalker
+
+pub enum LaunchError {
+    /// No such program on `PATH`, or the path is relative.
+    NotFound { program: str }
+    /// None of the known terminal emulators is installed.
+    NoTerminal
+    BadWorkDir { path: str }
+    /// What should open T3 links is not an absolute path to a program.
+    BadT3Program { path: str }
+    Spawn { program: str, code: i32 }
+    Window { why: NiriError }
+}
+
+pub fn LaunchError.message(e: LaunchError) -> str {
+    match e {
+        .NotFound { program } => "program not found: $program"
+        .NoTerminal => "no terminal emulator found (set TERMINAL)"
+        .BadWorkDir { path } => "working directory not found: $path"
+        .BadT3Program { path } => "not an absolute path to an executable file: $path (set --t3-bin)"
+        .Spawn { program, code } => "could not start $program: ${std.os.Errno { code }.message()}"
+        .Window { why } => why.message()
+    }
+}
+
+/// The absolute path `program` names: itself when absolute, else its first executable match in
+/// the absolute directories of `path`. A relative path is refused.
+pub fn find_program(program: str, path: str) -> Option<str> needs { blood_ipc_sys.Ipc } {
+    if program.contains("/") {
+        return if program.starts_with("/") && blood_ipc_sys.is_executable(program) { .Some(program.clone()) } else { .None }
+    }
+    if program.len() == 0 { return .None }
+    for dir in path.split(":") {
+        if !dir.starts_with("/") { continue }
+        let full = std.path.join(dir, program)
+        if blood_ipc_sys.is_executable(full) { return .Some(full) }
+    }
+    .None
+}
+
+/// A launch with everything resolved, so that it can be shown before it runs.
+pub struct Plan {
+    pub program: str
+    pub argv: Vec<str>
+    pub cwd: str
+}
+
+/// Terminals to look for when `$TERMINAL` is unset. All of them take `-e` and then the command.
+const TERMINALS: [str; 5] = ["ghostty", "kitty", "foot", "alacritty", "xterm"]
+
+/// Resolves the program, its working directory and, if asked, the terminal around it.
+pub fn plan_launch(argv: Vec<str>, cwd: str, terminal: bool, session: Session) -> Plan needs { blood_ipc_sys.Ipc } fails { LaunchError } {
+    if argv.len() == 0 { fail .NotFound { program: "" } }
+    let .Some(program) = find_program(argv[0], session.path) else { fail .NotFound { program: argv[0].clone() } }
+    if cwd.len() > 0 {
+        let st = blood_ipc_sys.stat(cwd) catch { std.os.Errno { .. } => blood_ipc_sys.FileStat {} }
+        if !cwd.starts_with("/") || !st.is_dir { fail .BadWorkDir { path: cwd.clone() } }
+    }
+    if !terminal { return Plan { program, argv: argv.clone(), cwd: cwd.clone() } }
+    let .Some(emulator) = find_terminal(session) else { fail .NoTerminal }
+    let full: Vec<str> = [emulator.clone(), "-e", program]
+    for i in 1..argv.len() { full.push(argv[i].clone()) }
+    Plan { program: emulator, argv: full, cwd: cwd.clone() }
+}
+
+priv fn find_terminal(session: Session) -> Option<str> needs { blood_ipc_sys.Ipc } {
+    if session.terminal.len() > 0 && find_program(session.terminal, session.path) is .Some(p) { return .Some(p.clone()) }
+    for t in TERMINALS { if find_program(t, session.path) is .Some(p) { return .Some(p.clone()) } }
+    .None
+}
+
+/// Starts the plan detached and returns the child's pid.
+pub fn Plan.start(p: Plan) -> i32 needs { blood_ipc_sys.Ipc } fails { LaunchError } {
+    blood_ipc_sys.spawn_detached(p.program, p.argv, p.cwd) catch {
+        std.os.Errno { code } => fail .Spawn { program: p.program.clone(), code }
+    }
+}
+
+/// The T3 Code window to bring forward: the one focused last, or the only one.
+/// `.None` when there is none, or when several give no hint which was used last.
+pub fn pick_existing(windows: Vec<NiriWindow>) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_at: u64 = 0
+    let count: u64 = 0
+    for w in windows {
+        if w.app_id != T3_APP_ID { continue }
+        if w.focused { return .Some(w.id) }
+        count += 1
+        if best is .None || w.focused_at > best_at { best = .Some(w.id); best_at = w.focused_at }
+    }
+    if count == 1 || best_at > 0 { best } else { .None }
+}
+
+/// The next move while waiting for a first T3 Code window.
+@derive(Copy, Eq, Show)
+pub enum ColdStep { Wait, Focus { id: u64 }, Cancel }
+
+priv fn focused_id(windows: Vec<NiriWindow>) -> Option<u64> {
+    for w in windows { if w.focused { return .Some(w.id) } }
+    .None
+}
+
+/// Focuses the one new T3 Code window. Gives up when the user has moved to another window or
+/// when more than one appeared.
+pub fn cold_step(before: Vec<NiriWindow>, now: Vec<NiriWindow>) -> ColdStep {
+    let fresh = [w.id for w in now if w.app_id == T3_APP_ID && !before.any({ b => b.id == w.id })]
+    if focused_id(now) is .Some(at) && focused_id(before) != Option.Some(at) && !fresh.contains(at) { return .Cancel }
+    match fresh.len() { 0 => .Wait, 1 => .Focus { id: fresh[0] }, _ => .Cancel }
+}
+
+/// How opening a thread went. The link was handed over in every case.
+@derive(Copy, Eq, Show)
+pub enum Activation {
+    Focused { id: u64 }
+    /// No window could be told apart, the user moved on, or none came up in time.
+    LeftAlone
+    /// Niri could not be asked, so focus is up to T3 Code.
+    NoCompositor
+}
+
+const COLD_POLL_MS: i64 = 100
+const COLD_LIMIT_MS: u64 = 4000
+
+/// Opens a `t3code://` link and brings T3 Code forward.
+pub fn open_thread(plan: Plan, socket: str) -> Activation needs { blood_ipc_sys.Ipc, std.sys.Clock } fails { LaunchError } {
+    let asked = try list_windows(socket)
+    plan.start()?
+    let .Ok(before) = asked else { return .NoCompositor }
+    if before.any({ w => w.app_id == T3_APP_ID }) {
+        let .Some(id) = pick_existing(before) else { return .LeftAlone }
+        focus_window(socket, id) catch { why => fail .Window { why } }
+        return .Focused { id }
+    }
+    let limit = blood_ipc_sys.Deadline.after_ms(COLD_LIMIT_MS)
+    while limit.left_ms() > 0 {
+        std.sys.Clock.sleep(std.time.millis(COLD_POLL_MS))
+        let now = list_windows(socket) catch {
+            // One late answer is no reason to stop waiting.
+            NiriError.NoSocket | NiriError.BadReply | NiriError.Io { .. } | NiriError.Refused { .. } => { continue }
+        }
+        match cold_step(before, now) {
+            .Wait => {}
+            .Cancel => return .LeftAlone
+            .Focus { id } => {
+                focus_window(socket, id) catch { why => fail .Window { why } }
+                return .Focused { id }
+            }
+        }
+    }
+    .LeftAlone
+}

@@ -1,0 +1,225 @@
+namespace blood_fff
+
+/// Searchable fields per item: title, subtitle, keywords.
+pub const FIELDS: u64 = 3
+/// Longest indexed prefix of a field and longest query, in folded units.
+pub const MAX_FIELD_UNITS: u64 = 1024
+pub const MAX_QUERY_UNITS: u64 = 256
+pub const DEFAULT_LIMIT: u64 = 64
+
+/// One thing to search. `kind` is a caller-chosen bit index under 64, `recency` a small bucket
+/// where more is newer, and `frecency` a score already decayed to now.
+pub struct IndexItem {
+    pub id: str
+    pub title: str
+    pub subtitle: str = ""
+    pub keywords: str = ""
+    pub kind: u32 = 0
+    pub frecency: f64 = 0.0
+    pub recency: u32 = 0
+}
+
+/// How an item matched, weakest first. It outranks every other part of the order.
+@derive(Copy, Eq, Show)
+pub enum MatchClass { All, Fuzzy, Substring, Prefix, Exact }
+
+pub fn MatchClass.label(c: MatchClass) -> str {
+    match c { .All => "all", .Fuzzy => "fuzzy", .Substring => "substring", .Prefix => "prefix", .Exact => "exact" }
+}
+
+/// One ranked hit. `spans_from..spans_to` index `SearchResults.spans`.
+@derive(Copy, Eq)
+pub struct MatchResult {
+    pub index: u64
+    pub class: MatchClass
+    pub text_score: u32
+    pub spans_from: u64 = 0
+    pub spans_to: u64 = 0
+}
+
+/// A half-open byte range of the original title.
+@derive(Copy, Eq, Show)
+pub struct HighlightSpan {
+    pub start: u32
+    pub end: u32
+}
+
+/// Hits best first. Reuse one across searches to keep its storage.
+pub struct SearchResults {
+    pub matches: Vec<MatchResult> = []
+    pub spans: Vec<HighlightSpan> = []
+    /// Items that matched, including those past `limit`.
+    pub total: u64 = 0
+}
+
+/// The merged title highlights of hit `i`, in order.
+pub fn SearchResults.spans_of(r: SearchResults, i: u64) -> [HighlightSpan] {
+    let m = r.matches[i]
+    r.spans.view_of()[m.spans_from..m.spans_to]
+}
+
+@derive(Copy)
+pub struct SearchOptions {
+    pub limit: u64 = DEFAULT_LIMIT
+    /// Bit `k` admits items whose `kind` is `k`.
+    pub kinds: u64 = std.u64.MAX
+    /// Off only to check that the cheap rejections lose no match.
+    pub prefilter: bool = true
+    pub highlights: bool = true
+}
+
+const WIDE_FLAG: u32 = 0x8000_0000
+const LEN_MASK: u32 = 0x7FFF_FFFF
+
+@derive(Copy)
+struct FieldRef {
+    mask: u64 = 0
+    from: u32 = 0
+    /// Low 31 bits hold unit length (<= MAX_FIELD_UNITS); bit 31 marks wide `u32` storage.
+    len_wide: u32 = 0
+}
+
+@inline
+fn FieldRef.len(f: FieldRef) -> u64 { (f.len_wide & LEN_MASK).to_u64() }
+
+@inline
+fn FieldRef.is_wide(f: FieldRef) -> bool { (f.len_wide & WIDE_FLAG) != 0 }
+
+struct Row {
+    fields: [FieldRef; 3]
+    longest: u32
+    /// First folded scalar of `title` (`0` when empty); occupies existing alignment padding.
+    title0: u32
+    kind_bit: u64
+    /// Frecency, recency and reversed id order, packed so that more is better.
+    tie: u64
+}
+
+/// An immutable, folded index over a list of items.
+pub struct Corpus {
+    priv items: Vec<IndexItem>
+    priv rows: Vec<Row>
+    /// OR of each item's field masks, apart from `rows` so rejecting touches little memory.
+    priv masks: Vec<u64>
+    /// First folded byte of each title (`0` if empty, `0xFF` if >= 0xFF): 10 KB for 10k items,
+    /// enabling a ~2 us SIMD prefix pre-scan before touching `rows` or `chars`.
+    priv title0_u8: Vec<u8>
+    /// Compact 1-byte folded characters and flags for fields whose folded scalars are all < 0x100.
+    priv chars_u8: Vec<u8>
+    priv flags_u8: Vec<u8>
+    /// Wide 4-byte folded characters and flags for fields containing any scalar >= 0x100.
+    priv chars_u32: Vec<u32>
+    priv flags_u32: Vec<u8>
+    /// True iff any item had `kind >= 64` (whose `kind_bit` is 0 even when `options.kinds == MAX`).
+    priv has_invalid_kind: bool
+}
+
+@derive(Copy)
+struct IdKey {
+    head0: u64
+    head1: u64
+    idx: u32
+}
+
+@inline
+@overflow(wrap)
+priv fn id_word(bytes: [u8], offset: u64) -> u64 {
+    let n = bytes.len()
+    if offset >= n { return 0 }
+    let w: u64 = 0
+    let take = std.num.min(n - offset, 8)
+    for k in 0..take {
+        w = w | (bytes[offset + k].to_u64() << (56 - k * 8))
+    }
+    w
+}
+
+/// Indexes `items`. Results refer to them by position.
+@overflow(wrap)
+pub fn Corpus.build(move items: Vec<IndexItem>) -> Corpus {
+    let n = items.len()
+    let order = Vec.with_capacity<IdKey>(n)
+    let total_bound: u64 = 0
+    let in_order = true
+    let prev_h0: u64 = 0
+    let prev_h1: u64 = 0
+    for i in 0..n {
+        let it: view IndexItem = items[i]
+        total_bound += std.num.min(it.title.len(), MAX_FIELD_UNITS)
+        total_bound += std.num.min(it.subtitle.len(), MAX_FIELD_UNITS)
+        total_bound += std.num.min(it.keywords.len(), MAX_FIELD_UNITS)
+        let id_bytes: [u8] = it.id
+        let h0 = id_word(id_bytes, 0)
+        let h1 = id_word(id_bytes, 8)
+        if in_order && i > 0 {
+            if h0 < prev_h0 || (h0 == prev_h0 && (h1 < prev_h1 || (h1 == prev_h1 && std.text.cmp(items[i - 1].id, it.id) == .Greater))) {
+                in_order = false
+            }
+        }
+        prev_h0 = h0
+        prev_h1 = h1
+        order.push(IdKey { head0: h0, head1: h1, idx: i.to_u32() })
+    }
+    let rank: Vec<u32> = Vec.filled(n, 0)
+    if in_order {
+        for i in 0..n { rank[i] = i.to_u32() }
+    } else {
+        order.sort_unstable_by { a, b =>
+            if a.head0 != b.head0 {
+                a.head0.cmp(b.head0)
+            } else if a.head1 != b.head1 {
+                a.head1.cmp(b.head1)
+            } else {
+                match std.text.cmp(items[a.idx.to_u64()].id, items[b.idx.to_u64()].id) {
+                    .Equal => a.idx.cmp(b.idx)
+                    other => other
+                }
+            }
+        }
+        for i in 0..n { rank[order[i].idx.to_u64()] = i.to_u32() }
+    }
+
+    let rows = Vec.with_capacity<Row>(n)
+    let masks = Vec.with_capacity<u64>(n)
+    let title0_u8 = Vec.with_capacity<u8>(n)
+    let chars_u8 = Vec.with_capacity<u8>(total_bound)
+    let flags_u8 = Vec.with_capacity<u8>(total_bound)
+    let chars_u32: Vec<u32> = []
+    let flags_u32: Vec<u8> = []
+    let has_invalid_kind = false
+    for i in 0..n {
+        let it: view IndexItem = items[i]
+        let f0 = fold_field_into(it.title, MAX_FIELD_UNITS, mut chars_u8, mut flags_u8, mut chars_u32, mut flags_u32)
+        let f1 = fold_field_into(it.subtitle, MAX_FIELD_UNITS, mut chars_u8, mut flags_u8, mut chars_u32, mut flags_u32)
+        let f2 = fold_field_into(it.keywords, MAX_FIELD_UNITS, mut chars_u8, mut flags_u8, mut chars_u32, mut flags_u32)
+
+        let l0 = f0.field.len_wide & LEN_MASK
+        let l1 = f1.field.len_wide & LEN_MASK
+        let l2 = f2.field.len_wide & LEN_MASK
+        let longest = l0
+        if l1 > longest { longest = l1 }
+        if l2 > longest { longest = l2 }
+        let mask = f0.field.mask | f1.field.mask | f2.field.mask
+        let fields = [f0.field, f1.field, f2.field]
+        let kind = it.kind.to_u64()
+        if kind >= 64 { has_invalid_kind = true }
+        let recency = std.num.min(it.recency.to_u64(), 0xFFFF)
+        let tie = (bounded_frecency(it.frecency) << 48) | (recency << 32) | (std.u32.MAX - rank[i]).to_u64()
+        rows.push(Row { fields, longest, title0: f0.first_ch, kind_bit: if kind < 64 { 1u64 << kind } else { 0 }, tie })
+        masks.push(mask)
+        title0_u8.push(if f0.first_ch >= 0xFF { 0xFF } else { f0.first_ch.to_u8() })
+    }
+    Corpus { items, rows, masks, title0_u8, chars_u8, flags_u8, chars_u32, flags_u32, has_invalid_kind }
+}
+
+/// How many items are indexed.
+pub fn Corpus.len(c: Corpus) -> u64 { c.items.len() }
+
+/// The item at position `i`.
+pub fn Corpus.item(c: Corpus, i: u64) -> view IndexItem { c.items[i] }
+
+/// Frecency as sixteenths, capped so it only separates items whose text matched equally well.
+priv fn bounded_frecency(score: f64) -> u64 {
+    if !(score > 0.0) { return 0 }
+    (std.f64.min(score, MAX_FRECENCY) * 16.0).to_u64()
+}

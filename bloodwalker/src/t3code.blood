@@ -1,0 +1,306 @@
+namespace bloodwalker
+
+pub const T3_APP_ID: str = "com.t3tools.T3Code"
+/// The program that opens `t3code://` links. Only `--t3-bin` names another: a desktop file is
+/// something any program of the user's can write.
+pub const T3_PROGRAM: str = "/opt/t3code-nightly-bin/t3code"
+
+pub struct T3Thread {
+    pub id: str
+    pub title: str
+    pub project: str
+    pub workspace: str
+    /// Unix seconds, 0 when unreadable.
+    pub updated_at: i64
+}
+
+@derive(Copy)
+pub enum T3Error {
+    /// There is no database, so T3 Code is not in use here.
+    Missing
+    /// The tables or columns the query needs are not there.
+    Schema
+    /// `environment-id` is missing or could not be part of a link.
+    BadEnvironment
+    /// A file was replaced by another while it was being read, so what was read was dropped.
+    Replaced
+    Sqlite { code: i32 }
+    Io { code: i32 }
+}
+
+pub fn T3Error.message(e: T3Error) -> str {
+    match e {
+        .Missing => "no T3 Code database"
+        .Schema => "the T3 Code database has a schema this version does not know"
+        .BadEnvironment => "the T3 Code environment-id is missing or malformed"
+        .Replaced => "the T3 Code database was replaced while it was being read"
+        .Sqlite { code } => "SQLite error $code"
+        .Io { code } => "T3 Code database: ${std.os.Errno { code }.message()}"
+    }
+}
+
+/// What one refresh did.
+@derive(Copy)
+pub enum Refresh {
+    Unchanged
+    /// `again` when the database moved while it was being read, so another refresh is due.
+    Updated { again: bool }
+    /// Nothing new was read. The threads from before are still there.
+    Stale { why: T3Error }
+}
+
+const THREADS_SQL: str = """
+    SELECT
+        t.thread_id,
+        COALESCE(NULLIF(TRIM(t.title), ''), 'Untitled thread'),
+        COALESCE(p.title, ''),
+        COALESCE(p.workspace_root, ''),
+        t.updated_at
+    FROM orchestration_v2_projection_threads AS t
+    LEFT JOIN projection_projects AS p
+        ON p.project_id = t.project_id
+    WHERE t.deleted_at IS NULL
+      AND t.archived_at IS NULL
+      AND p.deleted_at IS NULL
+      AND t.thread_id IS NOT NULL
+      AND t.thread_id <> ''
+      AND t.thread_id NOT LIKE 'thread:subagent:%'
+      AND t.thread_id NOT LIKE 'thread:delegated-task:%'
+      AND COALESCE(
+          CASE WHEN json_valid(t.payload_json)
+               THEN json_extract(t.payload_json, '$$.lineage.relationshipToParent')
+          END,
+          ''
+      ) <> 'subagent'
+    ORDER BY t.updated_at DESC, t.thread_id
+    """
+
+const THREAD_LIMITS: blood_sys.Limits = blood_sys.Limits { rows: 100000, cells: 500000, cell_bytes: 1048576, total_bytes: 67108864 }
+const MAX_ENVIRONMENT_BYTES: u64 = 1024
+
+/// Everything the list depends on besides the database's own version: the files a commit can
+/// touch, and the environment that goes into each link.
+@derive(Eq)
+struct Footprint {
+    main: blood_ipc_sys.FileStat
+    wal: blood_ipc_sys.FileStat
+    env: blood_ipc_sys.FileStat
+    environment: str
+}
+
+/// Whether an open connection to one also reads the other. A connection holds on to the WAL it
+/// opened just as it does to the database, so either being replaced leaves it in the past.
+fn Footprint.same_database(a: Footprint, b: Footprint) -> bool { a.main.same_file(b.main) && a.wal.same_file(b.wal) }
+
+/// The live thread list, read from T3 Code's database without ever writing to it. Holds one
+/// read-only connection, with no transaction open between refreshes. Give it back with `close`.
+pub linear struct T3Source {
+    priv dir: str
+    priv db: Option<blood_sys.Db>
+    priv seen: Option<(Footprint, i64)>
+    priv environment: str
+    priv threads: Vec<T3Thread>
+}
+
+/// A source over the T3 Code data directory `dir`. Opens nothing yet.
+pub fn T3Source.new(dir: str) -> T3Source {
+    T3Source { dir: dir.clone(), db: .None, seen: .None, environment: "", threads: [] }
+}
+
+pub fn T3Source.close(move s: T3Source) needs { blood_sys.Sqlite } {
+    let T3Source { db, .. } = move s
+    if move db is .Some(d) { d.close() }
+}
+
+fn T3Source.disconnect(mut s: T3Source) needs { blood_sys.Sqlite } {
+    let old = std.mem.replace(mut s.db, .None)
+    if move old is .Some(d) { d.close() }
+    s.seen = .None
+}
+
+priv fn footprint(dir: str) -> Footprint needs { blood_ipc_sys.Ipc } fails { T3Error } {
+    if !dir.starts_with("/") { fail .Missing }
+    let path = database_path(dir)
+    let main = blood_ipc_sys.stat(path) catch { std.os.Errno { code } => fail .Io { code } }
+    if !main.exists { fail .Missing }
+    let wal = blood_ipc_sys.stat("$path-wal") catch { std.os.Errno { code } => fail .Io { code } }
+    let read = blood_ipc_sys.read_file(std.path.join(dir, "environment-id"), MAX_ENVIRONMENT_BYTES) catch {
+        std.os.Errno { .. } => fail .BadEnvironment
+    }
+    let text = read.bytes.to_str() catch { std.Malformed { .. } => fail .BadEnvironment }
+    let environment = text.trim()
+    if !is_link_part(environment) { fail .BadEnvironment }
+    Footprint { main, wal, env: read.stat, environment }
+}
+
+priv fn database_path(dir: str) -> str { std.path.join(dir, "statev2.sqlite") }
+
+/// T3 Code's data directory, or nothing without a home. A source over nothing answers `.Missing`.
+pub fn t3_data_dir(session: Session) -> str {
+    if session.home.starts_with("/") { std.path.join(session.home, ".t3/userdata") } else { "" }
+}
+
+/// Reads the threads again if the files, `data_version` or the environment say they changed.
+/// Any failure keeps the last good list and drops the connection.
+pub fn T3Source.refresh(mut s: T3Source) -> Refresh needs { blood_ipc_sys.Ipc, blood_sys.Sqlite } {
+    let done = try s.read_changes()
+    match move done {
+        .Ok(r) => r
+        .Err(why) => { s.disconnect(); .Stale { why } }
+    }
+}
+
+/// Refreshes until the list matches the files, in at most three tries. A commit during a read
+/// asks for another at once; a replaced or locked database gets a moment first.
+pub fn T3Source.refresh_settled(mut s: T3Source) -> Refresh needs { blood_ipc_sys.Ipc, blood_sys.Sqlite, std.sys.Clock } {
+    let updated = false
+    for pause in [20i64, 80, 0] {
+        match s.refresh() {
+            .Unchanged => return if updated { .Updated { again: false } } else { .Unchanged }
+            .Updated { again: false } => return .Updated { again: false }
+            // Complete, though already behind. It stands if the tries run out.
+            .Updated { again: true } => updated = true
+            .Stale { why } => {
+                let passing = why is .Sqlite { .. } || why is .Replaced
+                if pause > 0 && passing { std.sys.Clock.sleep(std.time.millis(pause)); continue }
+                return if updated { .Updated { again: true } } else { .Stale { why } }
+            }
+        }
+    }
+    .Updated { again: true }
+}
+
+/// Opens the database when there is no connection, and returns the footprint that goes with it.
+fn T3Source.connect(mut s: T3Source, found: Footprint) -> Footprint needs { blood_ipc_sys.Ipc, blood_sys.Sqlite } fails { T3Error } {
+    if s.db is .Some(_) { return found.clone() }
+    let db = blood_sys.Db.open(database_path(s.dir)) catch { blood_sys.SqliteError { code } => fail .Sqlite { code } }
+    // The slot is empty, so what comes out holds no connection.
+    let empty = std.mem.replace(mut s.db, .Some(db))
+    if move empty is .Some(d) { d.close() }
+    // SQLite opens the WAL on the first read, and creates it when there was none.
+    if s.db is .Some(d) { let _ = d.data_version() catch { blood_sys.SqliteError { code } => fail .Sqlite { code } } }
+    let now = footprint(s.dir)?
+    let created = !found.wal.exists && now.main.same_file(found.main)
+    if !created && !now.same_database(found) { fail .Replaced }
+    now
+}
+
+fn T3Source.read_changes(mut s: T3Source) -> Refresh needs { blood_ipc_sys.Ipc, blood_sys.Sqlite } fails { T3Error } {
+    let found = footprint(s.dir)?
+    if s.seen is .Some(old) && !old.0.same_database(found) { s.disconnect() }
+    let before = s.connect(found)?
+    let fresh = if s.db is .Some(db) { read_database(db, s.seen, before)? } else { fail .Missing }
+    let .Some(got) = fresh else { return .Unchanged }
+    let after = footprint(s.dir)?
+    let again = needs_another(before, after, got.moved)?
+    s.environment = before.environment.clone()
+    s.threads = got.threads
+    s.seen = .Some((before, got.version))
+    .Updated { again }
+}
+
+/// Whether the files moved on during a read that is still good. Fails `.Replaced` when what was
+/// read belongs to files, or to an environment, that are no longer the ones in place.
+priv fn needs_another(before: Footprint, after: Footprint, moved: bool) -> bool fails { T3Error } {
+    if !before.same_database(after) || before.environment != after.environment { fail .Replaced }
+    moved || before != after
+}
+
+struct ThreadRead { threads: Vec<T3Thread>, version: i64, moved: bool }
+
+/// The threads, or `.None` when nothing changed since `seen`.
+priv fn read_database(db: blood_sys.Db, seen: Option<(Footprint, i64)>, now: Footprint) -> Option<ThreadRead> needs { blood_sys.Sqlite } fails { T3Error } {
+    try {
+        let version = db.data_version()?
+        if seen is .Some(old) && old.0 == now && old.1 == version { return .None }
+        if seen is .None { check_schema(db)? }
+        let rows = db.query(THREADS_SQL, THREAD_LIMITS)?
+        // The transaction is over; what follows works on the copy.
+        let threads = [
+            T3Thread {
+                id: rows.text(i, 0) ?? ""
+                title: rows.text(i, 1) ?? ""
+                project: rows.text(i, 2) ?? ""
+                workspace: rows.text(i, 3) ?? ""
+                updated_at: unix_seconds(rows.text(i, 4) ?? "")
+            } for i in 0..rows.len()
+        ]
+        .Some(ThreadRead { threads, version, moved: db.data_version()? != version })
+    } catch {
+        blood_sys.SqliteError { code } => fail .Sqlite { code }
+        e => fail e
+    }
+}
+
+priv fn check_schema(db: blood_sys.Db) needs { blood_sys.Sqlite } fails { T3Error, blood_sys.SqliteError } {
+    let threads = db.columns_of("orchestration_v2_projection_threads")?
+    for c in ["thread_id", "project_id", "title", "updated_at", "archived_at", "deleted_at", "payload_json"] {
+        if !threads.contains(c) { fail .Schema }
+    }
+    let projects = db.columns_of("projection_projects")?
+    for c in ["project_id", "title", "workspace_root", "deleted_at"] {
+        if !projects.contains(c) { fail .Schema }
+    }
+}
+
+priv fn unix_seconds(text: str) -> i64 {
+    let t = std.time.parse_rfc3339(text) catch { std.Malformed { .. } => { return 0 } }
+    t.ns / 1_000_000_000
+}
+
+/// Whether `id` can be one component of a link: bounded, printable, and no path of its own.
+pub fn is_link_part(id: str) -> bool {
+    if id.len() == 0 || id.len() > 256 || id.contains("..") || id == "." { return false }
+    for ch in id.chars() {
+        // C0, DEL and C1 controls, and what stands for bytes that were not text.
+        if ch < 32 || (ch >= 127 && ch < 160) || ch == 0xFFFD || ch == '/' || ch == '\\' { return false }
+    }
+    true
+}
+
+priv fn push_encoded(mut out: str, part: str) {
+    let bytes: [u8] = part
+    for b in bytes {
+        if b < 128 && (std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~') {
+            out.push_byte(b)
+        } else {
+            out.push("%")
+            std.text.push_hex_u64_upper(mut out, b.to_u64(), 2)
+        }
+    }
+}
+
+/// The link that opens a thread, each part percent-encoded once. `.None` when either id is unfit.
+pub fn thread_link(environment: str, thread: str) -> Option<str> {
+    if !is_link_part(environment) || !is_link_part(thread) { return .None }
+    let out = "t3code://threads/"
+    push_encoded(mut out, environment)
+    out.push("/")
+    push_encoded(mut out, thread)
+    .Some(out)
+}
+
+/// One launcher entry per thread that a link can reach.
+pub fn T3Source.entries(s: T3Source, now: i64) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for t in s.threads {
+        let .Some(url) = thread_link(s.environment, t.id) else { continue }
+        out.push(Entry {
+            id: "t3:${t.id}"
+            kind: .T3Thread
+            title: t.title.clone()
+            subtitle: t.project.clone()
+            // Only the last folder: the rest of the path is the same for most projects.
+            keywords: std.path.file_name(t.workspace) ?? ""
+            recency: if t.updated_at > 0 { recency_bucket(now - t.updated_at) } else { 0 }
+            action: .OpenThread { url }
+        })
+    }
+    out
+}
+
+/// Hands `url` to `program`, which must be an absolute path to an executable file.
+pub fn plan_t3(program: str, url: str) -> Plan needs { blood_ipc_sys.Ipc } fails { LaunchError } {
+    if !program.starts_with("/") || !blood_ipc_sys.is_executable(program) { fail .BadT3Program { path: program.clone() } }
+    Plan { program: program.clone(), argv: [program.clone(), url.clone()], cwd: "" }
+}

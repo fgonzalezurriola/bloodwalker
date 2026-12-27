@@ -1,0 +1,10 @@
+Package {
+    name: "blood_ipc_sys"
+    version: "0.1.0"
+    src: "src"
+    test_caps: [.Env, .Fs]
+    ffi: Ffi {
+        symbols: ["bw_*"]
+        common: Link { c_sources: ["csrc/bw_ipc.c"], c_flags: ["-O2", "-Wall", "-Wextra"] }
+    }
+}

@@ -1,0 +1,273 @@
+namespace blood_ipc_sys
+
+bundle Live = { Ipc, std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.SystemEnv }
+
+priv fn soon() -> Deadline { Deadline.after_ms(2000) }
+
+/// The errno of a connect that must fail.
+priv fn connect_error(path: str) -> i32 needs { Ipc } {
+    try {
+        let s = Socket.connect(path, soon())?
+        s.close()
+        0
+    } catch { std.os.Errno { code } => code }
+}
+
+priv fn close_raw(fd: i32) needs { Ipc } { let _ = Ipc.close(fd) }
+
+/// Blocks SIGTERM and ignores SIGPIPE in this process.
+priv fn block_and_ignore() needs { std.sys.ProcSys } {
+    let set = std.sys.SigSet { words: [1 << 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+    let old = set
+    let _ = std.sys.ProcSys.sigmask(0, mut set, mut old)
+    let _ = std.sys.ProcSys.signal(13, 1)
+}
+
+/// Waits for `pid` to be reaped and returns its status, or -1 after two seconds.
+priv fn wait_status(pid: i32) -> i32 needs { Ipc } fails { std.os.Errno } {
+    let limit = soon()
+    while limit.left_ms() > 0 {
+        if reap()? is .Some(r) && r.pid == pid { return r.status }
+    }
+    -1
+}
+
+test "a line goes there and back" {
+    provide { Live } {
+        let t = std.r#test.TempDir.with_prefix("bw-ipc")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("s.sock")?
+        let server = Socket.listen(path, 4)?
+        defer Socket.close(move server)
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+        let early = server.accept()?
+        if move early is .Some(s) { s.close(); fail std.NotFound {} }
+        let client = Socket.connect(path, soon())?
+        defer Socket.close(move client)
+        let .Some(peer) = server.accept()? else { fail std.NotFound {} }
+        defer Socket.close(move peer)
+        let line = std.bytes.Bytes.new()
+        client.send_all("hello\nrest", soon())?
+        peer.read_line(mut line, 100, soon())?
+        assert line.to_str()? == "hello"
+
+        // Larger than one chunk, but not than the socket's buffer.
+        let big = Vec.filled<u8>(100000, 'x')
+        big.push('\n')
+        peer.send_all(big, soon())?
+        client.read_line(mut line, 200000, soon())?
+        assert line.len() == 100000
+        peer.send_all(big, soon())?
+        assert try { client.read_line(mut line, 99999, soon())?; 0 } catch { std.os.Errno { code } => code } == std.os.EMSGSIZE
+    }
+}
+
+test "silence times out and a closed peer is reported" {
+    provide { Live } {
+        let t = std.r#test.TempDir.with_prefix("bw-ipc")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("s.sock")?
+        let server = Socket.listen(path, 4)?
+        defer Socket.close(move server)
+        let client = Socket.connect(path, soon())?
+        defer Socket.close(move client)
+        let line = std.bytes.Bytes.new()
+        let began = std.perf.now_ns()
+        assert try { client.read_line(mut line, 100, Deadline.after_ms(40))?; 0 } catch { std.os.Errno { code } => code } == std.os.ETIMEDOUT
+        let took = std.perf.now_ns() - began
+        assert took >= 40_000_000 && took < 1_000_000_000
+        let .Some(peer) = server.accept()? else { fail std.NotFound {} }
+        peer.close()
+        assert try { client.read_line(mut line, 100, soon())?; 0 } catch { std.os.Errno { code } => code } == std.os.ECONNRESET
+        assert try { client.send_all("x", soon())?; 0 } catch { std.os.Errno { code } => code } == std.os.EPIPE
+    }
+}
+
+test "connect names what went wrong" {
+    provide { Live } {
+        let t = std.r#test.TempDir.with_prefix("bw-ipc")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        assert connect_error(t.join("none")?) == std.os.ENOENT
+        let stale = t.join("stale")?
+        Socket.listen(stale, 1)?.close()
+        assert connect_error(stale) == std.os.ECONNREFUSED
+        assert connect_error("") == std.os.EINVAL
+        assert connect_error("a\x00b") == std.os.EINVAL
+        assert connect_error("/tmp/".repeat(40)) == std.os.ENAMETOOLONG
+        assert try { let s = Socket.listen(stale, 1)?; s.close(); 0 } catch { std.os.Errno { code } => code } == std.os.EADDRINUSE
+    }
+}
+
+test "stat follows replacement and absence" {
+    provide { Live } {
+        let t = std.r#test.TempDir.with_prefix("bw-ipc")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("f")?
+        assert stat(path)? == FileStat {}
+        assert stat("$path/below")? == FileStat {}
+        std.sys.write_text(path, "one")?
+        let a = stat(path)?
+        assert a.exists && a.size == 3 && a.ino != 0 && a.mtime_ns > 0 && !a.is_dir && a.is_file
+        std.sys.write_text(t.join("g")?, "two!")?
+        std.sys.Fs.rename(t.join("g")?, path)?
+        let b = stat(path)?
+        assert b.ino != a.ino && b.size == 4 && b != a && !a.same_file(b) && !a.same_file(FileStat {})
+        assert stat(t.path())?.is_dir
+        assert !is_executable(path) && !is_executable(t.path()) && is_executable("/bin/sh")
+    }
+}
+
+priv fn read_error(path: str, limit: u64) -> i32 needs { Ipc } {
+    try { let _ = read_file(path, limit)?; 0 } catch { std.os.Errno { code } => code }
+}
+
+priv fn run_tool(argv: Vec<str>) needs { Ipc } fails { std.os.Errno } {
+    let pid = spawn_detached(argv[0], argv, "")?
+    if wait_status(pid)? != 0 { fail std.os.Errno { code: std.os.EIO } }
+}
+
+test "a file is read through one descriptor, up to its limit" {
+    provide { Live } {
+        let t = std.r#test.TempDir.with_prefix("bw-ipc")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("f")?
+        std.sys.write_text(path, "x".repeat(10000))?
+        let got = read_file(path, 10000)?
+        assert got.bytes.len() == 10000 && got.stat == stat(path)?
+        assert read_error(path, 9999) == std.os.EFBIG
+        std.sys.write_text(path, "")?
+        assert read_file(path, 0)?.bytes.is_empty()
+        // This one says its size is 0 and then has more to give.
+        assert read_file("/proc/self/status", 100000)?.bytes.len() > 100
+        assert read_error("/proc/self/status", 20) == std.os.EFBIG
+        // Opening a pipe for reading would otherwise wait for a writer.
+        let pipe = t.join("pipe")?
+        run_tool(["/usr/bin/mkfifo", pipe.clone()])?
+        assert read_error(pipe, 10) == std.os.EINVAL && !stat(pipe)?.is_file
+        assert read_error("/dev/null", 10) == std.os.EINVAL
+        assert read_error(t.path(), 10) == std.os.EISDIR
+        assert read_error(t.join("none")?, 10) == std.os.ENOENT
+        assert read_error("", 10) == std.os.EINVAL
+    }
+}
+
+test "times beyond the clock's range are held at its ends" {
+    provide { Live } {
+        let t = std.r#test.TempDir.with_prefix("bw-ipc")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("f")?
+        run_tool(["/usr/bin/touch", "-d", "@9300000000", path.clone()])?
+        assert stat(path)?.mtime_ns == std.i64.MAX
+        run_tool(["/usr/bin/touch", "-d", "1969-12-31T23:59:59.5Z", path.clone()])?
+        assert stat(path)?.mtime_ns == -500_000_000
+    }
+}
+
+test "what poll reports decides whether to go on" {
+    assert poll_fault(POLLIN, 0) == std.os.ETIMEDOUT
+    assert poll_fault(POLLIN, POLLIN) == 0 && poll_fault(POLLOUT, POLLOUT) == 0
+    // The last bytes of a peer that is gone can still be read, but nothing can be sent to it.
+    assert poll_fault(POLLIN, POLLIN | POLLHUP) == 0
+    assert poll_fault(POLLIN, POLLHUP) == std.os.ECONNRESET && poll_fault(POLLIN, POLLERR) == std.os.ECONNRESET
+    assert poll_fault(POLLOUT, POLLOUT | POLLHUP) == std.os.EPIPE && poll_fault(POLLOUT, POLLERR) == std.os.EPIPE
+    assert poll_fault(POLLIN, POLLNVAL) == std.os.EBADF
+}
+
+test "a passed deadline ends a transfer that could go on" {
+    provide { Live } {
+        let t = std.r#test.TempDir.with_prefix("bw-ipc")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("s.sock")?
+        let server = Socket.listen(path, 4)?
+        defer Socket.close(move server)
+        let client = Socket.connect(path, soon())?
+        defer Socket.close(move client)
+        let .Some(peer) = server.accept()? else { fail std.NotFound {} }
+        defer Socket.close(move peer)
+        peer.send_all("ready\n", soon())?
+        // Both could make progress at once, so neither ever has to wait.
+        let line = std.bytes.Bytes.new()
+        assert try { client.read_line(mut line, 100, Deadline.after_ms(0))?; 0 } catch { std.os.Errno { code } => code } == std.os.ETIMEDOUT
+        assert try { client.send_all("x", Deadline.after_ms(0))?; 0 } catch { std.os.Errno { code } => code } == std.os.ETIMEDOUT
+        // A line of exactly the limit fits; one byte more does not.
+        client.read_line(mut line, 5, soon())?
+        assert line.to_str()? == "ready"
+        peer.send_all("ready!\n", soon())?
+        assert try { client.read_line(mut line, 5, soon())?; 0 } catch { std.os.Errno { code } => code } == std.os.EMSGSIZE
+        assert line.len() == 6
+    }
+}
+
+test "the user database knows this user's home" {
+    provide { Live } {
+        let .Some(home) = passwd_home() else { fail std.NotFound {} }
+        assert home.starts_with("/") && !home.contains("\x00")
+    }
+}
+
+test "a detached child gets a clean slate, and one that cannot start says why" {
+    provide { Live } {
+        let t = std.r#test.TempDir.with_prefix("bw-ipc")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // What the child must not inherit: an open descriptor without close-on-exec, a blocked
+        // signal and an ignored one.
+        let held = std.sys.Fs.open("/dev/null", .Read)?
+        defer std.sys.Fs.close_quiet(move held)
+        assert std.os.Libc.fcntl(held.borrow().raw_fd(), 0, 77)? == 77
+        defer close_raw(77)
+        block_and_ignore()
+        let script = r#"
+            printf '%s|' "$@" > args
+            pwd > cwd
+            ls -l /proc/$$/fd > fds
+            cut -d' ' -f6 /proc/$$/stat > sid
+            echo $$ > pid
+            exit 7
+            "#
+        let pid = spawn_detached("/bin/sh", ["sh", "-c", script, "sh", "a b", "", "$$HOME;*"], t.path())?
+        assert wait_status(pid)? == 7
+        assert std.sys.Fs.read_text(t.join("args")?)? == "a b||$$HOME;*|"
+        assert std.sys.Fs.read_text(t.join("cwd")?)?.trim() == std.sys.Fs.resolve(t.path())?
+        assert std.sys.Fs.read_text(t.join("sid")?)? == std.sys.Fs.read_text(t.join("pid")?)?
+        let fds = std.sys.Fs.read_text(t.join("fds")?)?
+        let null_fds: u64 = 0
+        for line in fds.lines() {
+            if line.contains("->") {
+                // `ls -l` itself runs with fd 1 on the file, but /proc/$$ is the shell's own table.
+                assert line.contains(" 0 -> /dev/null") || line.contains(" 1 -> /dev/null") || line.contains(" 2 -> /dev/null")
+                null_fds += 1
+            }
+        }
+        assert null_fds == 3
+assert !fds.contains(" 77 ->")
+
+        // Asked of a program that sets no signals itself, as a shell does.
+        let status = t.join("status")?
+        let plain = spawn_detached("/usr/bin/cp", ["cp", "/proc/self/status", status.clone()], "")?
+        assert wait_status(plain)? == 0
+        for line in std.sys.Fs.read_text(status)?.lines() {
+            if line.starts_with("SigBlk") || line.starts_with("SigIgn") { assert line.ends_with("0000000000000000") }
+        }
+
+        // Executable but neither a binary nor `#!`: a shell fallback would run it.
+        let odd = t.join("odd")?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(odd), .CreateNew, 0o700)?
+        let wrote = try std.sys.Fs.write_all(fd, "touch ran\n")
+        std.sys.Fs.close(move fd)?
+        assert wrote.is_ok()
+        let tries = [
+            ("/nonexistent/program", "", std.os.ENOENT),
+            (odd.clone(), t.path().clone(), 8),
+            ("/bin/true", "/nonexistent", std.os.ENOENT),
+            (t.path().clone(), "", std.os.EACCES),
+            ("/bin/tr\x00ue", "", std.os.EINVAL),
+        ]
+        for x in tries {
+            assert try { spawn_detached(x.0, ["x"], x.1)?; 0 } catch { std.os.Errno { code } => code } == x.2
+        }
+        assert try { spawn_detached("/bin/true", ["a\x00b"], "")?; 0 } catch { std.os.Errno { code } => code } == std.os.EINVAL
+        assert try { spawn_detached("/bin/true", [], "")?; 0 } catch { std.os.Errno { code } => code } == std.os.EINVAL
+        assert !std.sys.Fs.exists(t.join("ran")?)?
+        assert reap()? is .None
+    }
+}

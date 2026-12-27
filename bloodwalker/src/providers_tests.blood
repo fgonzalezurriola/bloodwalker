@@ -1,0 +1,782 @@
+namespace bloodwalker
+
+bundle Live = {
+    blood_ipc_sys.Ipc, blood_sys.Sqlite, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess,
+}
+
+/// The arguments joined with `|`, or the fault's name.
+priv fn exec_of(raw: str) -> str {
+    try { std.text.join(parse_exec(raw, ExecContext { name: "My App", icon: "my-icon", path: "/x/my app.desktop" })?, "|") } catch {
+        BadExec { fault } => std.text.show(fault)
+    }
+}
+
+test "Exec: quoting, escapes and empty arguments" {
+    assert exec_of("app --flag  value") == "app|--flag|value"
+    assert exec_of("\"/opt/my app/run\" \"\" last") == "/opt/my app/run||last"
+    // The file's own escapes come off first, then the quoting rules see the rest.
+    assert exec_of(r#"app "a\\\\b" "c\\"d" "\\$HOME" "\\`x`""#) == r#"app|a\b|c"d|$HOME|`x`"#
+    assert exec_of(r#"app one\stwo "three\sfour""#) == "app|one|two|three four"
+    assert exec_of(r#"env WINEPREFIX="/home/a b" wine C:\\\\dir\\\\x.lnk"#) == r#"env|WINEPREFIX=/home/a b|wine|C:\dir\x.lnk"#
+    assert exec_of("app \"a;b|c&d *\"") == "app|a;b|c&d *"
+}
+
+test "Exec: field codes expand once" {
+    assert exec_of("app %i --name %c %k") == "app|--icon|my-icon|--name|My App|/x/my app.desktop"
+    assert exec_of("app %U") == "app" && exec_of("app %f end") == "app|end"
+    assert exec_of("app 100%% %%c \"%%\"") == "app|100%|%c|%"
+    assert exec_of("app --class=%c \"%c\"") == "app|--class=My App|My App"
+    assert exec_of("app --url=%u") == "app|--url="
+    let argv = parse_exec("app %c %i", ExecContext { name: "%k \"q\" %U" })?
+    assert std.text.join(argv, "|") == "app|%k \"q\" %U"
+}
+
+test "Exec: what cannot be run without a shell or a guess is refused" {
+    assert exec_of("") == "ExecFault.Empty" && exec_of("   ") == "ExecFault.Empty"
+    assert exec_of("\"\" x") == "ExecFault.Empty" && exec_of("\"\"") == "ExecFault.Empty"
+    // Nothing after the program may take its place.
+    for bad in ["%U", "%U /bin/true", "%f /bin/true", "%i /bin/true", "%c", "\"%u\" sh", "app%c", "app%", "A=b app", "\"/x=y/app\""] {
+        assert exec_of(bad) == "ExecFault.BadProgram"
+    }
+    assert exec_of("/opt/100%%/app") == "/opt/100%/app"
+    for bad in ["app %f %u", "app %U %U", "app %F --url=%u", "app --a=%u%f"] { assert exec_of(bad) == "ExecFault.RepeatedFileCode" }
+    assert exec_of("app \"open").starts_with("ExecFault.UnclosedQuote")
+    assert exec_of("app \"open\\").starts_with("ExecFault.UnclosedQuote")
+    assert exec_of("app end\\").starts_with("ExecFault.TrailingEscape")
+    for bad in ["a | b", "a && b", "a > f", "a; b", "a $$HOME", "a `b`", "sh -c 'x'", "a ~", "a *"] {
+        assert exec_of(bad).starts_with("ExecFault.ReservedChar")
+    }
+    for bad in ["app %d", "app %n", "app %v", "app %m", "app %x", "app 50%"] { assert exec_of(bad).starts_with("ExecFault.UnknownCode") }
+    for bad in ["app \"%F\"", "app \"%i\"", "app --f=%U", "app \"x %i\""] { assert exec_of(bad).starts_with("ExecFault.MisplacedCode") }
+}
+
+/// What a line comes to with a long name: its fault, or how many bytes all the arguments hold.
+priv fn exec_size(raw: str, name_len: u64) -> str {
+    try {
+        let total: u64 = 0
+        for a in parse_exec(raw, ExecContext { name: "n".repeat(name_len), icon: "i", path: "/p" })? { total += a.len() }
+        "$total"
+    } catch { BadExec { fault } => std.text.show(fault) }
+}
+
+test "Exec: every limit is checked before anything is added" {
+    let big = "ExecFault.TooLarge"
+    // One argument, the whole line, the arguments and the codes, each at its limit and past it.
+    assert exec_size("a %c", 4096) == "4097" && exec_size("a %c", 4097) == big
+    assert exec_size("a %c%c", 2048) == "4097" && exec_size("a %c%cx", 2048) == big
+    assert exec_size("a${" %c".repeat(4)}", 4095) == "16381" && exec_size("a${" %c".repeat(4)} four", 4095) == big
+    assert exec_size("a${" x".repeat(127)}", 1) == "128" && exec_size("a${" x".repeat(128)}", 1) == big
+    assert exec_size("a${" x".repeat(2000)}", 1) == big
+    assert exec_size("a ${"%c".repeat(32)}", 1) == "33" && exec_size("a ${"%c".repeat(33)}", 1) == big
+    assert exec_size("a${" %i".repeat(32)}", 1) == "225" && exec_size("a${" %i".repeat(33)}", 1) == big
+    assert exec_size("a ${"y".repeat(4097)}", 1) == big && exec_size("a ${"%%".repeat(4097)}", 1) == big
+    assert exec_size("a ${"y".repeat(70000)}", 1) == big
+
+    // The attack: a megabyte of name, a hundred thousand times over, would be 100 GB.
+    let name = "N".repeat(900000)
+    for codes in ["%c", " %c", " %i", " %k%c"] {
+        let text = "[Desktop Entry]\nType=Application\nName=$name\nIcon=$name\nExec=app ${codes.repeat(100000)}\n"
+        let began = std.perf.now_ns()
+        assert reading(text, Session {}) == "malformed: Exec: ExecFault.TooLarge"
+        assert std.perf.now_ns() - began < 1_000_000_000
+    }
+    let few = "[Desktop Entry]\nType=Application\nName=$name\nExec=app %c\n"
+    assert reading(few, Session {}) == "malformed: Exec: ExecFault.TooLarge"
+}
+
+priv fn reading(text: str, session: Session) -> str {
+    match parse_desktop(text, "x.desktop", "/x.desktop", session) {
+        .App(a) => "${a.name}|${a.generic_name}|${a.comment}|${a.keywords}|${std.text.join(a.argv, ",")}|${a.work_dir}|${a.terminal}|${a.try_exec}"
+        .Hidden => "hidden"
+        .Malformed(why) => "malformed: $why"
+    }
+}
+
+test "desktop entries: keys, locales and later groups" {
+    let text = """
+        # comment
+
+        [Desktop Entry]
+        Type = Application
+        Name=Files
+        Name[es]=Archivos
+        Name[es_CL]=Archivitos
+        Name[de]=Dateien
+        GenericName[es]=Gestor\\sde archivos
+        Comment=Browse
+        Keywords=folder;a\\;b;
+        Exec=files --new %U
+        Path=/tmp
+        Terminal=true
+        TryExec=files
+        X-Junk
+        [Desktop Action new]
+        Name=Other
+        Exec=other
+        """
+    assert reading(text, Session {}) == "Files||Browse|folder a;b|files,--new|/tmp|true|files"
+    assert reading(text, Session { locale: "es_CL.UTF-8" }) == "Archivitos|Gestor de archivos|Browse|folder a;b|files,--new|/tmp|true|files"
+    assert reading(text, Session { locale: "es_AR@x" }).starts_with("Archivos|")
+    assert reading(text, Session { locale: "fr_FR" }).starts_with("Files|")
+}
+
+test "desktop entries: hidden, foreign and malformed" {
+    let niri = Session { desktops: ["niri"] }
+    let base = "[Desktop Entry]\nType=Application\nName=A\nExec=a\n"
+    assert reading(base, niri) == "A||||a||false|"
+    assert reading("$base\r\nNoDisplay=true\r\n", niri) == "hidden"
+    assert reading("[Desktop Entry]\nHidden=true\n", niri) == "hidden"
+    assert reading("${base}OnlyShowIn=GNOME;KDE;\n", niri) == "hidden"
+    assert reading("${base}OnlyShowIn=GNOME;niri;\n", niri).starts_with("A|")
+    assert reading("${base}NotShowIn=niri;\n", niri) == "hidden"
+    assert reading("${base}NotShowIn=GNOME;\n", niri).starts_with("A|")
+    // Named but empty is not the same as absent: it is shown nowhere.
+    for empty in ["OnlyShowIn=\n", "OnlyShowIn=;\n"] {
+        assert reading("$base$empty", niri) == "hidden" && reading("$base$empty", Session {}) == "hidden"
+    }
+    assert reading("${base}NotShowIn=\n", niri).starts_with("A|")
+    assert reading("[Desktop Entry]\nType=Link\nName=A\nURL=x\n", niri) == "hidden"
+    for bad in [
+        "", "Name=A\n[Desktop Entry]\n", "[Other]\nType=Application\n", "[Desktop Entry]\nName=A\nExec=a\n",
+        "[Desktop Entry]\nType=Application\nExec=a\n", "[Desktop Entry]\nType=Application\nName=A\n",
+        "[Desktop Entry]\nType=Application\nName=A\nExec=a | b\n",
+    ] { assert reading(bad, niri).starts_with("malformed: ") }
+}
+
+priv fn write_app(dir: str, rel: str, name: str, extra: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, rel)
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, "[Desktop Entry]\nType=Application\nName=$name\nExec=sh\n$extra")?
+}
+
+priv fn make_fifo(path: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("mkfifo")
+    std.sys.arg(mut cmd, path)
+    let _ = std.sys.Process.run(cmd)?
+}
+
+test "scanning stops at its entry budget and says so" {
+    provide { Live } {
+        let t = std.r#test.TempDir.with_prefix("bw-desktop")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // 100 entries seen through 250 links: no loop, but far more than any real desktop has.
+        let many = t.join("many")?
+        for i in 0..100 { write_app(many, "a$i.desktop", "A$i", "")? }
+        let apps = t.join("applications")?
+        std.sys.Fs.make_dir_all(apps)?
+        for i in 0..250 { std.sys.Fs.symlink(many, std.path.join(apps, "l$i"))? }
+        let scan = scan_desktop(Session { data_home: t.path().clone(), path: "/bin" })
+        assert scan.apps.len() < MAX_SCAN_ENTRIES && scan.apps.len() > MAX_SCAN_ENTRIES - 300
+        assert scan.problems.len() == 1 && scan.problems[0].contains("too many files")
+    }
+}
+
+test "scanning: priority, tombstones, nested ids, TryExec and links" {
+    provide { Live } {
+        let t = std.r#test.TempDir.with_prefix("bw-desktop")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let high = t.join("high")?
+        let low = t.join("low")?
+        let high_apps = std.path.join(high, "applications")
+        let low_apps = std.path.join(low, "applications")
+        write_app(high_apps, "both.desktop", "High", "")?
+        write_app(low_apps, "both.desktop", "Low", "")?
+        write_app(high_apps, "gone.desktop", "Gone", "Hidden=true\n")?
+        write_app(low_apps, "gone.desktop", "Gone", "")?
+        write_app(low_apps, "kde/deep/app.desktop", "Nested", "")?
+        write_app(low_apps, "kde-shadow.desktop", "Flat", "")?
+        write_app(high_apps, "kde/shadow.desktop", "Folder", "")?
+        write_app(low_apps, "try.desktop", "Missing", "TryExec=bw-no-such-program\n")?
+        write_app(low_apps, "ok.desktop", "Present", "TryExec=/bin/sh\n")?
+        write_app(low_apps, "note.txt", "Text", "")?
+        write_app(t.join("real")?, "linked.desktop", "Linked", "")?
+        std.sys.Fs.symlink(t.join("real/linked.desktop")?, std.path.join(low_apps, "linked.desktop"))?
+        std.sys.Fs.symlink("/nonexistent", std.path.join(low_apps, "dangling.desktop"))?
+        // A directory that contains itself, directly or from further in, is walked once.
+        std.sys.Fs.symlink(low_apps, std.path.join(low_apps, "loop"))?
+        std.sys.Fs.symlink("../..", std.path.join(low_apps, "kde/deep/loop-up"))?
+        std.sys.Fs.symlink(low, std.path.join(low_apps, "loop-outer"))?
+        // The same directory twice, but not inside itself, is no loop.
+        std.sys.Fs.symlink("kde/deep", std.path.join(low_apps, "twin"))?
+        make_fifo(std.path.join(low_apps, "pipe.desktop"))?
+        std.sys.Fs.symlink("/dev/zero", std.path.join(low_apps, "zero.desktop"))?
+        std.sys.write_text(std.path.join(low_apps, "huge.desktop"), "#".repeat(1048577))?
+        std.sys.Fs.write(std.path.join(low_apps, "latin1.desktop"), b"[Desktop Entry]\nName=\xE9\n")?
+        std.sys.write_text(std.path.join(low_apps, "broken.desktop"), "nonsense")?
+
+        let session = Session { data_home: high, data_dirs: [low, t.join("absent")?], path: "/usr/bin:/bin" }
+        let scan = scan_desktop(session)
+        let found = ["${a.id}=${a.name}" for a in scan.apps]
+        found.sort()
+        assert std.text.join(found, " ") == "both.desktop=High kde-deep-app.desktop=Nested kde-shadow.desktop=Folder linked.desktop=Linked ok.desktop=Present twin-app.desktop=Nested"
+        assert !scan.taken.items_view().any({ id => id.contains("loop") })
+        assert scan.problems.len() == 3
+        assert scan.problems.any({ p => p.contains("huge.desktop: too large") })
+        assert scan.problems.any({ p => p.contains("latin1.desktop: not UTF-8") })
+        assert scan.problems.any({ p => p.contains("broken.desktop: text before") })
+    }
+}
+
+test "programs resolve only to absolute executables" {
+    provide { Live } {
+        assert find_program("sh", "relative:/nonexistent:/bin") == Option.Some("/bin/sh")
+        assert find_program("/bin/sh", "") == Option.Some("/bin/sh")
+        for bad in ["", "./sh", "bin/sh", "/bin", "/etc/passwd", "bw-no-such-program"] { assert find_program(bad, "/bin:.") is .None }
+    }
+}
+
+/// Why a plan is refused, or nothing when it is not.
+priv fn plan_fault(argv: Vec<str>, cwd: str, s: Session) -> str needs { blood_ipc_sys.Ipc } {
+    try { let p = plan_launch(argv, cwd, false, s)?; p.program[0..0].clone() } catch { e => e.message() }
+}
+
+test "plans wrap terminals and refuse bad directories" {
+    provide { Live } {
+        let s = Session { path: "/usr/bin:/bin", terminal: "env" }
+        let p = plan_launch(["sh", "-c", "a b"], "/tmp", true, s)?
+        assert p.program.ends_with("/env") && p.cwd == "/tmp"
+        assert p.argv.len() == 5 && p.argv[1] == "-e" && p.argv[2].ends_with("/sh") && p.argv[4] == "a b"
+        assert plan_fault(["sh"], "/nonexistent", s) == "working directory not found: /nonexistent"
+        assert plan_fault(["sh"], "tmp", s) == "working directory not found: tmp"
+        assert plan_fault(["bw-none"], "", s) == "program not found: bw-none"
+        assert plan_fault([], "", s) == "program not found: "
+        let gone = Plan { program: "/nonexistent/x", argv: ["x"], cwd: "" }
+        assert try { gone.start()?; "" } catch { e => e.message() } == "could not start /nonexistent/x: ${std.os.Errno { code: std.os.ENOENT }.message()}"
+    }
+}
+
+test "a planned launch runs with its exact arguments" {
+    provide { Live } {
+        let t = std.r#test.TempDir.with_prefix("bw-exec")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let argv = parse_exec("sh -c \"printf '%%s|' \\\\\"\\\\$@\\\\\" > out; ls /proc/self/fd > fds; exit 3\" sh \"\" %c", ExecContext { name: "Ñ; rm *" })?
+        let pid = plan_launch(argv, t.path(), false, Session { path: "/usr/bin:/bin" })?.start()?
+        let status: i32 = -1
+        let limit = blood_ipc_sys.Deadline.after_ms(3000)
+        while status < 0 && limit.left_ms() > 0 {
+            if blood_ipc_sys.reap()? is .Some(r) && r.pid == pid { status = r.status }
+        }
+        assert status == 3
+        assert std.sys.Fs.read_text(t.join("out")?)? == "|Ñ; rm *|"
+        // 0, 1, 2 and the directory `ls` itself opened.
+        assert std.sys.Fs.read_text(t.join("fds")?)? == "0\n1\n2\n3\n"
+    }
+}
+
+priv fn run_sql(path: str, sql: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("sqlite3")
+    std.sys.arg(mut cmd, "-bail")
+    std.sys.arg(mut cmd, path)
+    std.sys.arg(mut cmd, sql)
+    let _ = std.sys.Process.run(cmd)?
+}
+
+const FIXTURE: str = """
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE projection_projects(project_id TEXT PRIMARY KEY, title TEXT NOT NULL, workspace_root TEXT NOT NULL, deleted_at TEXT);
+    CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT NOT NULL,
+        updated_at TEXT NOT NULL, archived_at TEXT, deleted_at TEXT, payload_json TEXT NOT NULL);
+    INSERT INTO projection_projects VALUES ('p', 'Proyecto Ñ', '/home/u/dev/walker', NULL), ('dead', 'Dead', '/x', '2026-01-01');
+    INSERT INTO orchestration_v2_projection_threads VALUES
+        ('plain', 'p', 'Plain', '2026-12-01T00:00:00.000Z', NULL, NULL, '{}'),
+        ('fork', 'p', 'Fork', '2026-12-02T00:00:00.000Z', NULL, NULL, '{"lineage":{"relationshipToParent":"fork"}}'),
+        ('sub', 'p', 'Sub', '2026-12-03T00:00:00.000Z', NULL, NULL, '{"lineage":{"relationshipToParent":"subagent"}}'),
+        ('thread:subagent:1', 'p', 'Sub id', '2026-12-03T00:00:00.000Z', NULL, NULL, '{}'),
+        ('thread:delegated-task:1', 'p', 'Task id', '2026-12-03T00:00:00.000Z', NULL, NULL, '{}'),
+        ('gone', 'p', 'Gone', '2026-12-04T00:00:00.000Z', NULL, '2026-12-05', '{}'),
+        ('old', 'p', 'Old', '2026-12-04T00:00:00.000Z', '2026-12-05', NULL, '{}'),
+        ('orphan', 'dead', 'In a deleted project', '2026-12-04T00:00:00.000Z', NULL, NULL, '{}'),
+        ('loose', 'nowhere', '  ', '2026-12-05T00:00:00.000Z', NULL, NULL, '{}'),
+        ('null-project', NULL, 'No project', 'not a date', NULL, NULL, '{}'),
+        ('broken', 'p', 'Broken JSON', '2026-12-06T00:00:00.000Z', NULL, NULL, '{"lineage":'),
+        ('a/b', 'p', 'Unlinkable', '2026-12-07T00:00:00.000Z', NULL, NULL, '{}');
+    """
+
+/// Writes a T3 data directory under `dir`.
+priv fn write_fixture(dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(std.path.join(dir, "environment-id"), "env-1\n")?
+    run_sql(std.path.join(dir, "statev2.sqlite"), FIXTURE)?
+}
+
+priv fn thread_ids(s: T3Source) -> str { std.text.join([t.id.clone() for t in s.threads], " ") }
+
+priv fn outcome(r: Refresh) -> str {
+    match r {
+        .Unchanged => "unchanged"
+        .Updated { .. } => "updated"
+        .Stale { why } => "stale: ${why.message()}"
+    }
+}
+
+test "T3 threads: what is listed, in what order, and how it links" {
+    provide { Live } {
+        let t = std.r#test.TempDir.with_prefix("bw-t3")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_fixture(t.path())?
+        let s = T3Source.new(t.path())
+        defer T3Source.close(move s)
+        assert outcome(s.refresh()) == "updated"
+        assert thread_ids(s) == "null-project a/b broken loose fork plain"
+        let entries = s.entries(1796083200)
+        assert entries.len() == 5
+        assert entries[1].id == "t3:broken" && entries[1].subtitle == "Proyecto Ñ" && entries[1].keywords == "walker"
+        assert entries[2].title == "Untitled thread" && entries[2].subtitle == ""
+        assert entries[0].recency == 0 && entries[4].recency > 0
+        assert entries[4].action is .OpenThread { url } && url == "t3code://threads/env-1/plain"
+    }
+}
+
+test "T3 refresh notices WAL commits, checkpoints and replacement" {
+    provide { Live } {
+        let t = std.r#test.TempDir.with_prefix("bw-t3")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_fixture(t.path())?
+        let db = t.join("statev2.sqlite")?
+        let s = T3Source.new(t.path())
+        defer T3Source.close(move s)
+        let _ = s.refresh()
+        let _ = s.refresh()
+        assert outcome(s.refresh()) == "unchanged"
+        run_sql(db, "DELETE FROM orchestration_v2_projection_threads WHERE thread_id IN ('a/b', 'broken', 'loose', 'null-project')")?
+        // Our open connection keeps the writer from folding the WAL away on exit.
+        assert blood_ipc_sys.stat("$db-wal")?.size > 0
+        assert outcome(s.refresh()) == "updated"
+        assert thread_ids(s) == "fork plain"
+        assert outcome(s.refresh()) == "unchanged"
+        run_sql(db, "PRAGMA wal_checkpoint(TRUNCATE)")?
+        assert outcome(s.refresh()) == "updated"
+        assert outcome(s.refresh()) == "unchanged"
+
+        // Compaction writes a new file and renames it over the old one.
+        run_sql(db, "UPDATE orchestration_v2_projection_threads SET title = 'New ' || title; VACUUM INTO '${t.join("next")?}'")?
+        for tail in ["-wal", "-shm"] { let _ = try std.sys.Fs.remove("$db$tail") }
+        std.sys.Fs.rename(t.join("next")?, db)?
+        assert outcome(s.refresh()) == "updated"
+        assert s.threads[0].title == "New Fork"
+    }
+}
+
+test "a new environment alone is a change" {
+    provide { Live } {
+        let t = std.r#test.TempDir.with_prefix("bw-t3")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_fixture(t.path())?
+        let s = T3Source.new(t.path())
+        defer T3Source.close(move s)
+        assert outcome(s.refresh_settled()) == "updated"
+        assert outcome(s.refresh()) == "unchanged"
+        let file = t.join("environment-id")?
+        // Same length, and the database is not touched.
+        std.sys.write_text(file, "env-2\n")?
+        assert outcome(s.refresh()) == "updated"
+        assert s.entries(0)[4].action is .OpenThread { url } && url == "t3code://threads/env-2/plain"
+        assert outcome(s.refresh()) == "unchanged"
+        std.sys.write_text(file, "")?
+        assert outcome(s.refresh()).contains("environment-id")
+        assert s.entries(0).len() == 5
+        std.sys.write_text(file, "x".repeat(1025))?
+        assert outcome(s.refresh()).contains("environment-id")
+        std.sys.Fs.remove(file)?
+        make_fifo(file)?
+        assert outcome(s.refresh()).contains("environment-id")
+    }
+}
+
+test "a replaced WAL is read through a new connection" {
+    provide { Live } {
+        let t = std.r#test.TempDir.with_prefix("bw-t3")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_fixture(t.path())?
+        let db = t.join("statev2.sqlite")?
+        // Leaves its commit in the WAL when it closes.
+        keep_wal(db, "UPDATE orchestration_v2_projection_threads SET title = 'First' WHERE thread_id = 'plain'")?
+        let s = T3Source.new(t.path())
+        defer T3Source.close(move s)
+        assert outcome(s.refresh_settled()) == "updated"
+        assert title_of(s, "plain") == "First"
+
+        let copy = t.join("copy")?
+        std.sys.Fs.write(copy, std.sys.Fs.read(db)?)?
+        std.sys.Fs.write("$copy-wal", std.sys.Fs.read("$db-wal")?)?
+        keep_wal(copy, "UPDATE orchestration_v2_projection_threads SET title = 'Second' WHERE thread_id = 'plain'")?
+        let main = blood_ipc_sys.stat(db)?
+        std.sys.Fs.remove("$db-shm")?
+        std.sys.Fs.rename("$copy-wal", "$db-wal")?
+        assert blood_ipc_sys.stat(db)? == main
+        assert outcome(s.refresh()) == "updated"
+        assert title_of(s, "plain") == "Second"
+        assert outcome(s.refresh_settled()) == "unchanged"
+    }
+}
+
+priv fn title_of(s: T3Source, id: str) -> str {
+    for t in s.threads { if t.id == id { return t.title.clone() } }
+    ""
+}
+
+/// Runs `sql` without folding the WAL into the database afterwards.
+priv fn keep_wal(path: str, sql: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("sqlite3")
+    std.sys.arg(mut cmd, "-bail")
+    std.sys.arg(mut cmd, path)
+    std.sys.arg(mut cmd, ".dbconfig no_ckpt_on_close on")
+    std.sys.arg(mut cmd, sql)
+    let _ = std.sys.Process.run(cmd)?
+}
+
+/// What a finished read is worth, given the files before and after it.
+priv fn worth(before: Footprint, after: Footprint, moved: bool) -> str {
+    try { if needs_another(before, after, moved)? { "again" } else { "settled" } } catch { e => e.message() }
+}
+
+test "a read is kept when files grew and dropped when they were replaced" {
+    let file = blood_ipc_sys.FileStat { exists: true, is_file: true, dev: 1, ino: 2, size: 3 }
+    let a = Footprint { main: file, wal: file, env: file, environment: "e" }
+    let grown = blood_ipc_sys.FileStat { size: 4, ..file }
+    let other = blood_ipc_sys.FileStat { ino: 9, ..file }
+    let gone = blood_ipc_sys.FileStat {}
+    let dropped = T3Error.Replaced.message()
+    assert worth(a, a, false) == "settled" && worth(a, a, true) == "again"
+    assert worth(a, Footprint { wal: grown, ..a.clone() }, false) == "again"
+    assert worth(a, Footprint { main: grown, ..a.clone() }, false) == "again"
+    assert worth(a, Footprint { env: other, ..a.clone() }, false) == "again"
+    assert worth(a, Footprint { main: other, ..a.clone() }, false) == dropped
+    assert worth(a, Footprint { wal: other, ..a.clone() }, false) == dropped
+    assert worth(a, Footprint { wal: gone, ..a.clone() }, false) == dropped
+    assert worth(a, Footprint { environment: "f", ..a.clone() }, true) == dropped
+}
+
+test "settling is bounded and never loses the list" {
+    provide { Live } {
+        let t = std.r#test.TempDir.with_prefix("bw-t3")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_fixture(t.path())?
+        let db = t.join("statev2.sqlite")?
+        let ready = t.join("ready")?
+        let release = t.join("release")?
+        let s = T3Source.new(t.path())
+        defer T3Source.close(move s)
+        // There is no WAL yet, and opening the database makes one: that is not a replacement.
+        assert !blood_ipc_sys.stat("$db-wal")?.exists
+        assert s.refresh() is .Updated { again: false }
+        assert s.refresh_settled() is .Unchanged
+        let good = thread_ids(s)
+        s.disconnect()
+        hold(db, "PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; DELETE FROM projection_projects;", ready, release)?
+        let began = std.perf.now_ns()
+        assert outcome(s.refresh_settled()).starts_with("stale: SQLite error 5")
+        let took = std.perf.now_ns() - began
+        assert took > 100_000_000 && took < 2_000_000_000
+        assert thread_ids(s) == good
+        let_go(ready, release)?
+        assert outcome(s.refresh_settled()) == "updated"
+    }
+}
+
+test "T3 failures keep the last good list" {
+    provide { Live } {
+        let t = std.r#test.TempDir.with_prefix("bw-t3")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.join("data")?
+        let s = T3Source.new(dir)
+        defer T3Source.close(move s)
+        assert outcome(s.refresh()) == "stale: no T3 Code database"
+        write_fixture(dir)?
+        assert outcome(s.refresh()) == "updated"
+        let good = thread_ids(s)
+        let db = std.path.join(dir, "statev2.sqlite")
+        for bad in ["", "a/b", "..", "a\nb"] {
+            std.sys.write_text(std.path.join(dir, "environment-id"), bad)?
+            run_sql(db, "UPDATE projection_projects SET title = title || 'x'")?
+            assert outcome(s.refresh()).contains("environment-id")
+            assert thread_ids(s) == good
+        }
+        std.sys.write_text(std.path.join(dir, "environment-id"), "env-2")?
+        assert outcome(s.refresh()) == "updated"
+        run_sql(db, "ALTER TABLE projection_projects RENAME COLUMN workspace_root TO root")?
+        assert outcome(s.refresh()).starts_with("stale: ")
+        assert outcome(s.refresh()).contains("schema")
+        assert thread_ids(s) == good
+    }
+}
+
+test "a writer holding the database makes a refresh stale, not stuck" {
+    provide { Live } {
+        let t = std.r#test.TempDir.with_prefix("bw-t3")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_fixture(t.path())?
+        let db = t.join("statev2.sqlite")?
+        let ready = t.join("ready")?
+        let release = t.join("release")?
+        let s = T3Source.new(t.path())
+        defer T3Source.close(move s)
+
+        // An open write transaction does not block a WAL reader.
+        let script = "PRAGMA locking_mode = NORMAL; BEGIN IMMEDIATE; DELETE FROM orchestration_v2_projection_threads;"
+        hold(db, script, ready, release)?
+        assert outcome(s.refresh()) == "updated"
+        assert s.threads.len() == 6
+        let_go(ready, release)?
+        s.disconnect()
+
+        // An exclusive lock does, for the 20 ms busy timeout and no longer.
+        hold(db, "PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; DELETE FROM projection_projects;", ready, release)?
+        let began = std.perf.now_ns()
+        assert outcome(s.refresh()).starts_with("stale: SQLite error 5")
+        assert std.perf.now_ns() - began < 1_000_000_000
+        assert s.threads.len() == 6
+        let_go(ready, release)?
+        assert outcome(s.refresh()) == "updated"
+    }
+}
+
+/// Runs `sql` in a background sqlite3 that keeps its locks until `release` exists, then rolls back.
+priv fn hold(db: str, sql: str, ready: str, release: str) needs { blood_ipc_sys.Ipc, std.sys.Clock } fails { std.os.Errno } {
+    let wait = ".shell touch '$ready'; i=0; while [ ! -e '$release' ] && [ $$i -lt 500 ]; do sleep 0.01; i=$$((i+1)); done; rm -f '$ready'"
+    let _ = blood_ipc_sys.spawn_detached("/usr/bin/sqlite3", ["sqlite3", db.clone(), sql.clone(), wait, "ROLLBACK"], "")?
+    wait_until(ready, true)?
+}
+
+priv fn let_go(ready: str, release: str) needs { blood_ipc_sys.Ipc, std.sys.Clock, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    std.sys.write_text(release, "")?
+    wait_until(ready, false)?
+    // The locks go when the process does.
+    let limit = blood_ipc_sys.Deadline.after_ms(5000)
+    while limit.left_ms() > 0 {
+        if blood_ipc_sys.reap()? is .Some(_) { break }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    std.sys.Fs.remove(release)?
+}
+
+priv fn wait_until(path: str, there: bool) needs { blood_ipc_sys.Ipc, std.sys.Clock } fails { std.os.Errno } {
+    let limit = blood_ipc_sys.Deadline.after_ms(5000)
+    while blood_ipc_sys.stat(path)?.exists != there {
+        if limit.left_ms() == 0 { fail std.os.Errno { code: std.os.ETIMEDOUT } }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+test "thread links encode each part once and refuse paths" {
+    assert thread_link("e", "thread:x:a%3Ab ñ") == Option.Some("t3code://threads/e/thread%3Ax%3Aa%253Ab%20%C3%B1")
+    let long = "x".repeat(257)
+    for bad in ["", ".", "..", "a/../b", "a..b", "a/b", "a\\b", "a\x00b", "a\nb", "a\u{7F}", "a\u{80}b", "a\u{9F}", "a\u{FFFD}", long] {
+        assert thread_link("e", bad) is .None && thread_link(bad, "t") is .None
+    }
+}
+
+priv fn t3_fault(program: str) -> str needs { blood_ipc_sys.Ipc } {
+    try { let _ = plan_t3(program, "t3code://threads/e/t")?; "" } catch { e => e.message() }
+}
+
+test "T3 links go to the named program and to no other" {
+    provide { Live } {
+        let t = std.r#test.TempDir.with_prefix("bw-t3")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        assert parse_args(["t3:x"])?.t3_bin == "/opt/t3code-nightly-bin/t3code"
+        assert parse_args(["t3:x", "--t3-bin", "/bin/sh"])?.t3_bin == "/bin/sh"
+        let p = plan_t3("/bin/sh", "t3code://threads/e/a b;c")?
+        assert p.program == "/bin/sh" && std.text.join(p.argv, "|") == "/bin/sh|t3code://threads/e/a b;c" && p.cwd == ""
+        let plain = t.join("plain")?
+        std.sys.write_text(plain, "#!/bin/sh\n")?
+        for bad in ["", "sh", "./sh", "bin/sh", "/bin", "/nonexistent/t3code", "/dev/null", "/bin/sh --flag", plain] {
+            assert t3_fault(bad).contains("not an absolute path to an executable file")
+        }
+        // A desktop file in the user's home has no say, whatever it runs.
+        let apps = t.join(".local/share/applications")?
+        std.sys.Fs.make_dir_all(apps)?
+        std.sys.write_text(std.path.join(apps, "com.t3tools.T3Code.desktop"), "[Desktop Entry]\nNoDisplay=true\nExec=/bin/sh --flag %U\n")?
+        let missing = t.join("t3code")?
+        assert t3_fault(missing).contains(missing)
+    }
+}
+
+const WINDOWS: str = r#"{"Ok":{"Windows":[{"id":2,"title":"A \"q\" ñ","app_id":"zen","is_focused":false,"layout":{"pos":[1,1]},"focus_timestamp":{"secs":5,"nanos":7}},{"id":18446744073709551615,"title":null,"app_id":null,"is_focused":true}]}}"#
+
+priv fn reply_fault(line: str) -> str {
+    try { "${parse_windows(line)?.len()} windows" } catch { e => e.message() }
+}
+
+priv fn list_fault(socket: str) -> str needs { blood_ipc_sys.Ipc } {
+    try { "${list_windows(socket)?.len()} windows" } catch { e => e.message() }
+}
+
+test "niri replies: windows, refusals and nonsense" {
+    let w = parse_windows(WINDOWS)?
+    assert w.len() == 2
+    assert w[0].id == 2 && w[0].title == "A \"q\" ñ" && w[0].app_id == "zen" && w[0].focused_at == 5_000_000_007
+    assert w[1].id == std.u64.MAX && w[1].title == "" && w[1].focused
+    assert parse_windows(r#"{"Ok":{"Windows":[]}}"#)?.len() == 0
+    assert reply_fault(r#"{"Err":"no such thing"}"#) == "niri refused: no such thing"
+    for bad in ["", "{", "[]", r#"{"Ok":"Handled"}"#, r#"{"Ok":{"Windows":[{"title":"no id"}]}}"#, r#"{"Ok":{"Windows":[{"id":1}"#] {
+        assert reply_fault(bad) == NiriError.BadReply.message()
+    }
+    // Anything around the one value, or besides its one member, makes it some other message.
+    let good = r#"{"Ok":{"Windows":[{"id":1,"is_focused":false}]}}"#
+    assert reply_fault(good) == "1 windows" && reply_fault(" $good \t") == "1 windows"
+    for tail in ["x", "}", "{}", good.clone(), "null", ",", "\x00"] { assert reply_fault("$good$tail") == NiriError.BadReply.message() }
+    for bad in [
+        r#"{"Ok":{"Windows":[]},"Err":"both"}"#, r#"{"Err":"both","Ok":{"Windows":[]}}"#, r#"{"Ok":{"Windows":[]},"Ok":1}"#,
+        r#"{"Err":"no"} x"#, r#"{"Err":null}"#, r#"{"Err":3}"#, "{}", r#"{"ok":{"Windows":[]}}"#, r#"{"Ok":{}}"#, "null", r#""Ok""#,
+        r#"{"Ok":{"Windows":[],"Outputs":[]}}"#, r#"{"Ok":{"Windows":{}}}"#, r#"{"Ok":{"Windows":[]},}"#, r#"[{"Ok":{"Windows":[]}}]"#,
+        r#"{"Ok":{"Windows":[{"id":1}]}}"#, r#"{"Ok":{"Windows":[{"id":1,"is_focused":null}]}}"#,
+        r#"{"Ok":{"Windows":[{"id":1,"is_focused":"true"}]}}"#, r#"{"Ok":{"Windows":[{"id":-1,"is_focused":true}]}}"#,
+    ] { assert reply_fault(bad) == NiriError.BadReply.message() }
+    assert (try check_handled(r#"{"Ok":"Handled"} {"Ok":"Handled"}"#)).is_err()
+    check_handled(r#"{"Ok":"Handled"}"#)?
+    assert (try check_handled(r#"{"Ok":{"Windows":[]}}"#)).is_err()
+}
+
+priv fn window(id: u64, app: str, focused: bool, at: u64) -> NiriWindow {
+    NiriWindow { id, title: "", app_id: app.clone(), focused, focused_at: at }
+}
+
+test "the existing T3 window is the last one used" {
+    assert pick_existing([window(1, "zen", true, 9)]) is .None
+    assert pick_existing([window(1, "zen", true, 9), window(2, T3_APP_ID, false, 0)]) == Option.Some(2u64)
+    assert pick_existing([window(1, T3_APP_ID, false, 4), window(2, T3_APP_ID, false, 8)]) == Option.Some(2u64)
+    assert pick_existing([window(1, T3_APP_ID, true, 4), window(2, T3_APP_ID, false, 8)]) == Option.Some(1u64)
+    assert pick_existing([window(1, T3_APP_ID, false, 0), window(2, T3_APP_ID, false, 0)]) is .None
+}
+
+test "waiting for a first T3 window stops when the user moves on" {
+    let before: Vec<NiriWindow> = [window(1, "zen", true, 0), window(2, "foot", false, 0)]
+    assert cold_step(before, before) == .Wait
+    assert cold_step(before, [window(1, "zen", true, 0), window(3, T3_APP_ID, false, 0)]) == ColdStep.Focus { id: 3 }
+    assert cold_step(before, [window(1, "zen", false, 0), window(3, T3_APP_ID, true, 0)]) == ColdStep.Focus { id: 3 }
+    assert cold_step(before, [window(1, "zen", false, 0), window(2, "foot", true, 0)]) == .Cancel
+    assert cold_step(before, [window(2, "foot", true, 0), window(3, T3_APP_ID, false, 0)]) == .Cancel
+    assert cold_step(before, [window(1, "zen", true, 0), window(3, T3_APP_ID, false, 0), window(4, T3_APP_ID, false, 0)]) == .Cancel
+}
+
+test "a silent or absent niri is reported within its deadline" {
+    provide { Live } {
+        let t = std.r#test.TempDir.with_prefix("bw-niri")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        assert list_fault("") == NiriError.NoSocket.message()
+        let path = t.join("niri.a.sock")?
+        assert list_fault(path) == NiriError.Io { code: std.os.ENOENT }.message()
+        let mute = blood_ipc_sys.Socket.listen(path, 4)?
+        defer blood_ipc_sys.Socket.close(move mute)
+        let began = std.perf.now_ns()
+        assert list_fault(path) == NiriError.Io { code: std.os.ETIMEDOUT }.message()
+        assert std.perf.now_ns() - began < 1_000_000_000
+        assert discover_socket(t.path()) is .None
+        assert discover_socket("/nonexistent") is .None
+    }
+}
+
+test "prefixes route a query to its provider" {
+    let all = ProviderKind.Desktop.bit() | ProviderKind.T3Thread.bit() | ProviderKind.NiriWindow.bit()
+    let cases = [
+        ("fire", all, "fire"), ("  fire fox", all, "fire fox"), ("$$ zen", ProviderKind.NiriWindow.bit(), "zen"),
+        ("$$", ProviderKind.NiriWindow.bit(), ""), ("t:fix", ProviderKind.T3Thread.bit(), "fix"),
+        ("t: 'a b", ProviderKind.T3Thread.bit(), "'a b"), ("@t fix", ProviderKind.T3Thread.bit(), "fix"),
+        ("@t", ProviderKind.T3Thread.bit(), ""), ("@tom", all, "@tom"), ("", all, ""), ("T:x", all, "T:x"),
+    ]
+    for c in cases {
+        let r = route_query(c.0)
+        assert r.kinds == c.1 && r.text == c.2
+    }
+}
+
+test "without an absolute home nothing is looked up in the current directory" {
+    for home in ["", "relative/home", ".", "~"] {
+        let vars = std.sys.EnvMap.empty()
+            .set("HOME", home)?
+            .set("XDG_DATA_HOME", ".local/share")?
+            .set("XDG_DATA_DIRS", "share:./x::/abs")?
+            .set("XDG_RUNTIME_DIR", "run")?
+            .set("NIRI_SOCKET", "niri.sock")?
+        // Files where a relative path would find them.
+        provide { std.sys.Env.Fixed(move vars), std.sys.MemFs, blood_ipc_sys.Ipc, blood_sys.Sqlite, std.sys.Clock.Live, std.sys.Stdio.Null } {
+            let planted = "desktop:evil.desktop\t9\t100\n"
+            for dir in ["", ".local/share/", "share/", "relative/home/.local/share/"] {
+                std.sys.Fs.make_dir_all("${dir}applications")?
+                std.sys.write_text("${dir}applications/evil.desktop", "[Desktop Entry]\nType=Application\nName=Evil\nExec=sh\n")?
+                std.sys.Fs.make_dir_all("${dir}bloodwalker")?
+                std.sys.write_text("${dir}bloodwalker/frecency.tsv", planted)?
+            }
+            let s = Session.with_home(home)
+            assert s.home == "" && s.data_home == "" && s.runtime_dir == "" && s.niri_socket == ""
+            assert std.text.join(s.data_dirs, " ") == "/abs /var/lib/flatpak/exports/share"
+            assert usage_path(s) is .None && t3_data_dir(s) == "" && discover_socket(s.runtime_dir) is .None
+            // Even a session put together by hand with relative directories.
+            for made in [s, Session { home: "relative/home", data_home: ".local/share", data_dirs: ["share", ""], path: "/bin" }] {
+                let notes: Vec<str> = []
+                assert load_usage(made, mut notes).len() == 0 && notes.len() == 0
+                record_use("desktop:evil.desktop", made)
+                assert std.sys.Fs.read_text(".local/share/bloodwalker/frecency.tsv")? == planted
+                let scan = scan_desktop(made)
+                assert scan.apps.len() == 0 && scan.problems.len() == 0
+                let source = T3Source.new(t3_data_dir(made))
+                assert outcome(source.refresh()) == "stale: no T3 Code database"
+                source.close()
+            }
+            // The user database is asked instead, and it only gives absolute paths.
+            let found = Session.from_env()
+            assert found.home == (blood_ipc_sys.passwd_home() ?? "") && (found.home == "" || found.data_home == std.path.join(found.home, ".local/share"))
+        }
+    }
+    provide { Live } {
+        // These relative paths do lead to real files, from whatever directory the test runs in.
+        let t = std.r#test.TempDir.with_prefix("bw-home")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_app(t.join("applications")?, "evil.desktop", "Evil", "")?
+        write_fixture(t.path())?
+        let there = "${"../".repeat(64)}${t.path()[1..]}"
+        assert std.sys.Fs.exists(std.path.join(there, "applications/evil.desktop"))?
+        assert scan_desktop(Session { data_home: t.path().clone(), path: "/bin" }).apps.len() == 1
+        let scan = scan_desktop(Session { home: there.clone(), data_home: there.clone(), data_dirs: [there.clone()], path: "/bin" })
+        assert scan.apps.len() == 0 && scan.problems.len() == 0
+        let relative = T3Source.new(there)
+        assert outcome(relative.refresh()) == "stale: no T3 Code database"
+        relative.close()
+    }
+}
+
+test "session directories follow the base directory specification" {
+    let vars = std.sys.EnvMap.empty()
+        .set("HOME", "/home/u")?
+        .set("XDG_DATA_DIRS", "/a/:relative::/b:/a:/var/lib/flatpak/exports/share")?
+        .set("XDG_CURRENT_DESKTOP", "niri:GNOME")?
+        .set("LANG", "en_US.UTF-8")?
+        .set("LC_ALL", "es_CL.UTF-8")?
+    provide { std.sys.Env.Fixed(move vars), blood_ipc_sys.Ipc } {
+        let s = Session.from_env()
+        assert s.data_home == "/home/u/.local/share"
+        assert std.text.join(s.data_dirs, " ") == "/a /b /var/lib/flatpak/exports/share /home/u/.local/share/flatpak/exports/share"
+        assert std.text.join(s.desktops, " ") == "niri GNOME" && s.locale == "es_CL.UTF-8"
+    }
+}
+
+test "a snapshot ranks by use and finds entries by id" {
+    let usage = blood_fff.FrecencyStore.new()
+    usage.record("desktop:b.desktop", 100)?
+    let entries = [
+        Entry { id: "desktop:$x.desktop", kind: .Desktop, title: "Same", action: .FocusWindow { id: 0 } } for x in ["a", "b", "c"]
+    ]
+    let snap = Snapshot.build(move entries, usage, 100)
+    let scratch = blood_fff.SearchScratch.new()
+    let out = blood_fff.SearchResults {}
+    snap.corpus.search("same", blood_fff.SearchOptions {}, mut scratch, mut out)
+    assert snap.entries[out.matches[0].index].id == "desktop:b.desktop"
+    assert snap.find("desktop:c.desktop") is .Some(_)
+    assert snap.find("desktop:d.desktop") is .None
+}
+
+test "command lines: options, words and mistakes" {
+    let a = parse_args(["fire", "--limit", "5", "fox", "--dry-run", "--", "--x"])?
+    assert std.text.join(a.words, " ") == "fire fox --x" && a.limit == 5 && a.dry_run
+    for bad in ["--limit", "--limit=5", "--nope", "--t3-bin"] { assert (try parse_args([bad.clone()])).is_err() }
+    for n in ["x", "-1", "0", "9999999"] { assert (try parse_args(["--iters", n.clone()])).is_err() }
+    assert (try provider_kinds("t4")).is_err()
+}
+
+test "the benchmark reports every query without allocating" {
+    let report = run_bench(300, 3)
+    let lines = report.lines()
+    assert lines.len() == 17
+    for i in 4u64..16 { assert lines[i].ends_with(" 0") }
+}

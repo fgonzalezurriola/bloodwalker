@@ -1,0 +1,182 @@
+namespace blood_sys
+
+const SQLITE_RANGE: i32 = 25
+
+bundle Live = { Sqlite, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess }
+
+/// Runs `sql` against a throwaway database with the sqlite3 command.
+priv fn write_sql(path: str, sql: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("sqlite3")
+    std.sys.arg(mut cmd, "-bail")
+    std.sys.arg(mut cmd, path)
+    std.sys.arg(mut cmd, sql)
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn open_error(path: str) -> i32 needs { Sqlite } {
+    try { let db = Db.open(path)?; db.close(); 0 } catch { SqliteError { code } => code }
+}
+
+const ROOMY: Limits = Limits { rows: 100, cells: 1000, cell_bytes: 1000, total_bytes: 10000 }
+
+priv fn query_error(db: Db, sql: str) -> i32 needs { Sqlite } { limit_error(db, sql, ROOMY) }
+
+priv fn limit_error(db: Db, sql: str, limits: Limits) -> i32 needs { Sqlite } {
+    try { let _ = db.query(sql, limits)?; 0 } catch { SqliteError { code } => code }
+}
+
+test "rows come back whole: NULL, empty, NUL bytes, Unicode and numbers" {
+    provide { Live } {
+        let t = std.r#test.TempDir.with_prefix("bw-sqlite")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("a.db")?
+        write_sql(path, "CREATE TABLE t(a, b); INSERT INTO t VALUES (NULL, ''), ('ñ東', 42), (CAST(x'610062' AS TEXT), x'ff')")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        let r = db.query("SELECT a, b FROM t ORDER BY rowid", ROOMY)?
+        assert r.len() == 3
+        assert r.text(0, 0) is .None
+        assert r.text(0, 1) == Option.Some("")
+        assert r.text(1, 0) == Option.Some("ñ東")
+        assert r.text(1, 1) == Option.Some("42")
+        assert r.text(2, 0) == Option.Some("a\x00b")
+        assert r.text(2, 1) == Option.Some("\u{FFFD}")
+        assert db.query("SELECT a FROM t WHERE 0", ROOMY)?.len() == 0
+        assert std.text.join(db.columns_of("t")?, ",") == "a,b"
+        assert db.columns_of("it's not there")?.len() == 0
+    }
+}
+
+test "nothing can write through the connection" {
+    provide { Live } {
+        let t = std.r#test.TempDir.with_prefix("bw-sqlite")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("a.db")?
+        write_sql(path, "CREATE TABLE t(a); INSERT INTO t VALUES (1)")?
+        let before = std.sys.Fs.read(path)?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        for sql in [
+            "INSERT INTO t VALUES (2)", "DELETE FROM t", "UPDATE t SET a = 2", "DROP TABLE t", "CREATE TABLE u(a)",
+            "CREATE TEMP TABLE u(a)",
+        ] { assert query_error(db, sql) == SQLITE_AUTH }
+        assert query_error(db, "VACUUM") == NOT_READ_ONLY
+        assert query_error(db, "SELECT load_extension('x')") != 0
+        assert query_error(db, "SELECT nope FROM t") == 1
+        assert query_error(db, "") == 21
+        assert std.sys.Fs.read(path)? == before
+    }
+}
+
+test "the authorizer refuses transactions, attached databases and settings" {
+    provide { Live } {
+        let t = std.r#test.TempDir.with_prefix("bw-sqlite")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("a.db")?
+        write_sql(path, "CREATE TABLE t(a); INSERT INTO t VALUES (1)")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        for sql in [
+            "BEGIN", "BEGIN IMMEDIATE", "COMMIT", "ROLLBACK", "SAVEPOINT s", "RELEASE s", "DETACH main",
+            "ATTACH '${t.join("b.db")?}' AS b", "VACUUM INTO '${t.join("b.db")?}'",
+            "PRAGMA query_only = OFF", "PRAGMA query_only=OFF", "pragma Query_Only(0)", "PRAGMA main.query_only = 0",
+            "PRAGMA trusted_schema = ON", "PRAGMA busy_timeout = 99999", "PRAGMA locking_mode = EXCLUSIVE",
+            "PRAGMA journal_mode = DELETE", "PRAGMA user_version = 9", "PRAGMA wal_checkpoint", "PRAGMA data_version = 1",
+            "PRAGMA table_info", "PRAGMA query_only", "SELECT * FROM pragma_locking_mode('EXCLUSIVE')",
+        ] {
+            let code = query_error(db, sql)
+            // `VACUUM INTO` compiles but is no read, and a pragma with effects has no table form.
+            assert (code & 0xFF) == SQLITE_AUTH || (sql.starts_with("VACUUM") && code == NOT_READ_ONLY) || (sql.contains("pragma_") && code == 1)
+            // Nothing stayed open, so the next query still runs and still sees one row.
+            assert db.query("SELECT a FROM t", ROOMY)?.len() == 1
+        }
+        assert !std.sys.Fs.exists(t.join("b.db")?)?
+        assert db.query("PRAGMA table_info(t)", ROOMY)?.len() == 1
+        // A second writer gets in, so no lock was left behind either.
+        write_sql(path, "INSERT INTO t VALUES (2)")?
+    }
+}
+
+test "each limit holds on its own, and a failed query leaves nothing open" {
+    provide { Live } {
+        let t = std.r#test.TempDir.with_prefix("bw-sqlite")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("a.db")?
+        write_sql(path, "CREATE TABLE t(a, b); INSERT INTO t VALUES ('four', 1), (NULL, 2), ('x', 3)")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        let sql = "SELECT a, b FROM t"
+        let exact = Limits { rows: 3, cells: 6, cell_bytes: 4, total_bytes: 8 + 6 * CELL_OVERHEAD }
+        assert limit_error(db, sql, exact) == 0
+        assert limit_error(db, sql, Limits { rows: 2, ..exact }) == TOO_MANY_ROWS
+        assert limit_error(db, sql, Limits { cells: 5, ..exact }) == TOO_MANY_ROWS
+        assert limit_error(db, sql, Limits { cell_bytes: 3, ..exact }) == TOO_MANY_BYTES
+        assert limit_error(db, sql, Limits { total_bytes: exact.total_bytes - 1, ..exact }) == TOO_MANY_BYTES
+        // Cells without text still count, or a table of NULLs would have no limit.
+        assert limit_error(db, "SELECT NULL FROM t", Limits { total_bytes: 26, ..exact }) == TOO_MANY_BYTES
+        // An error in the middle of the rows.
+        assert query_error(db, "SELECT abs(CASE b WHEN 3 THEN -9223372036854775807 - 1 ELSE b END) FROM t") == 1
+        write_sql(path, "INSERT INTO t VALUES ('y', 4)")?
+        assert db.query(sql, ROOMY)?.len() == 4
+    }
+}
+
+test "columns are counted in the row, after another connection changed the table" {
+    provide { Live } {
+        let t = std.r#test.TempDir.with_prefix("bw-sqlite")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("a.db")?
+        write_sql(path, "CREATE TABLE t(a); INSERT INTO t VALUES ('one')")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        let stmt: u64 = 0
+        assert Sqlite.prepare(db.handle, "SELECT * FROM t", mut stmt) == 0
+        defer Sqlite.finalize(stmt)
+        assert Sqlite.column_count(stmt) == 1
+        let n: i64 = 0
+        assert Sqlite.text_len(stmt, 0, mut n) == SQLITE_RANGE
+        write_sql(path, "ALTER TABLE t ADD COLUMN b DEFAULT 'two'")?
+        assert Sqlite.step(stmt) == SQLITE_ROW && Sqlite.column_count(stmt) == 2
+        assert Sqlite.text_len(stmt, 1, mut n) == 0 && n == 3
+        let text = std.bytes.Bytes.zeroed(3)
+        let into: [u8] = text.slice_mut(0, 3)
+        for col in [2i32, -1] {
+            assert Sqlite.text_len(stmt, col, mut n) == SQLITE_RANGE && Sqlite.text_copy(stmt, col, mut into) == SQLITE_RANGE
+        }
+        assert Sqlite.is_idle(db.handle) == 0
+    }
+}
+
+test "a path that cannot be opened says so and creates nothing" {
+    provide { Live } {
+        let t = std.r#test.TempDir.with_prefix("bw-sqlite")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let missing = t.join("none.db")?
+        assert open_error(missing) == SQLITE_CANTOPEN
+        assert !std.sys.Fs.exists(missing)?
+        assert open_error("relative.db") == BAD_PATH
+        assert open_error("file:$missing?mode=rwc") == BAD_PATH
+        assert open_error("") == BAD_PATH && open_error("/a\x00b") == BAD_PATH
+        std.sys.write_text(missing, "this is not a database, only text that is long enough")?
+        let db = Db.open(missing)?
+        defer Db.close(move db)
+        assert query_error(db, "SELECT * FROM sqlite_schema") == 26
+    }
+}
+
+test "data_version moves with another connection's commit" {
+    provide { Live } {
+        let t = std.r#test.TempDir.with_prefix("bw-sqlite")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("a.db")?
+        write_sql(path, "PRAGMA journal_mode=WAL; CREATE TABLE t(a); INSERT INTO t VALUES (1)")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        let v = db.data_version()?
+        assert db.query("SELECT a FROM t", ROOMY)?.len() == 1
+        assert db.data_version()? == v
+        write_sql(path, "INSERT INTO t VALUES (2)")?
+        assert db.data_version()? != v
+        assert db.query("SELECT a FROM t", ROOMY)?.len() == 2
+    }
+}

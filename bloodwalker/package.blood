@@ -1,0 +1,13 @@
+Package {
+    name: "bloodwalker"
+    version: "0.1.0"
+    src: "src"
+    entry: "bloodwalker.main"
+    deps: [
+        Dep { name: "blood_fff", source: .Path { path: "../blood_fff" }, caps: [.Fs] }
+        Dep { name: "blood_ipc_sys", source: .Path { path: "../blood_ipc_sys" }, allow_ffi: true }
+        Dep { name: "blood_sys", source: .Path { path: "../blood_sys" }, allow_ffi: true }
+    ]
+    caps: [.Clock, .Env, .Fs, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+}

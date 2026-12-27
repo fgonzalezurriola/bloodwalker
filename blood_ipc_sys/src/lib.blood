@@ -1,0 +1,256 @@
+namespace blood_ipc_sys
+
+/// The C half, in `csrc/bw_ipc.c`. Each call returns 0 or a positive errno. Provide it at the
+/// root; everything else goes through the functions below.
+pub shareable extern service Ipc {
+    priv fn poll(fd: i32, events: i32, timeout_ms: i32, mut revents: i32) -> i32 = "bw_poll"
+    priv fn connect(path: [u8], timeout_ms: i32, mut fd: i32) -> i32 = "bw_connect"
+    priv fn listen(path: [u8], backlog: i32, mut fd: i32) -> i32 = "bw_listen"
+    priv fn accept(listener: i32, mut fd: i32) -> i32 = "bw_accept"
+    priv fn recv(fd: i32, mut buf: [u8], mut n: u64) -> i32 = "bw_recv"
+    priv fn send(fd: i32, buf: [u8], mut n: u64) -> i32 = "bw_send"
+    priv fn close(fd: i32) -> i32 = "bw_close"
+    priv fn stat(path: [u8], mut exists: i32, @ptr mut out: [i64]) -> i32 = "bw_stat"
+    priv fn open_regular(path: [u8], mut fd: i32, @ptr mut out: [i64]) -> i32 = "bw_open_regular"
+    priv fn read(fd: i32, mut buf: [u8], mut n: u64) -> i32 = "bw_read"
+    priv fn passwd_home(mut buf: [u8], mut n: u64) -> i32 = "bw_passwd_home"
+    priv fn check_executable(path: [u8]) -> i32 = "bw_check_executable"
+    priv fn spawn(path: [u8], args: [u8], argc: i32, cwd: [u8], mut pid: i32) -> i32 = "bw_spawn_detached"
+    priv fn reap(mut pid: i32, mut status: i32) -> i32 = "bw_reap"
+}
+
+/// Fails with the errno a call returned. Nothing here reads the thread's `errno`.
+priv fn check(code: i32) fails { std.os.Errno } {
+    if code != 0 { fail std.os.Errno { code } }
+}
+
+/// A moment on the monotonic clock that a sequence of waits must not pass.
+@derive(Copy)
+pub struct Deadline { priv at_ns: u64 }
+
+pub fn Deadline.after_ms(ms: u64) -> Deadline { Deadline { at_ns: std.perf.now_ns() + ms * 1_000_000 } }
+
+/// Whole milliseconds left, rounded up; 0 once it has passed.
+pub fn Deadline.left_ms(d: Deadline) -> i32 {
+    let now = std.perf.now_ns()
+    if now >= d.at_ns { return 0 }
+    std.num.min((d.at_ns - now + 999_999) / 1_000_000, 3_600_000).to_i32()
+}
+
+/// Fails `ETIMEDOUT` once the deadline has passed, however busy the peer keeps us.
+priv fn Deadline.check(d: Deadline) fails { std.os.Errno } {
+    if d.left_ms() == 0 { fail std.os.Errno { code: std.os.ETIMEDOUT } }
+}
+
+const POLLIN: i32 = 1
+const POLLOUT: i32 = 4
+const POLLERR: i32 = 8
+const POLLHUP: i32 = 16
+const POLLNVAL: i32 = 32
+
+/// A non-blocking, close-on-exec Unix stream socket. Give it back with `close`.
+pub linear struct Socket { priv fd: i32 }
+
+/// Connects to the socket at `path`, confirming with `SO_ERROR` when the connect had to wait.
+pub fn Socket.connect(path: str, deadline: Deadline) -> Socket needs { Ipc } fails { std.os.Errno } {
+    let fd: i32 = -1
+    check(Ipc.connect(path, deadline.left_ms(), mut fd))?
+    Socket { fd }
+}
+
+/// Listens at `path` with mode 0600. An existing file there fails `EADDRINUSE`.
+pub fn Socket.listen(path: str, backlog: i32) -> Socket needs { Ipc } fails { std.os.Errno } {
+    let fd: i32 = -1
+    check(Ipc.listen(path, backlog, mut fd))?
+    Socket { fd }
+}
+
+/// The next waiting client, or `.None` when there is none yet.
+pub fn Socket.accept(listener: Socket) -> Option<Socket> needs { Ipc } fails { std.os.Errno } {
+    let fd: i32 = -1
+    let code = Ipc.accept(listener.fd, mut fd)
+    if code == std.os.EAGAIN { return .None }
+    check(code)?
+    .Some(Socket { fd })
+}
+
+pub fn Socket.close(move s: Socket) needs { Ipc } {
+    let Socket { fd } = move s
+    let _ = Ipc.close(fd)
+}
+
+priv fn wait(fd: i32, events: i32, deadline: Deadline) needs { Ipc } fails { std.os.Errno } {
+    let got: i32 = 0
+    check(Ipc.poll(fd, events, deadline.left_ms(), mut got))?
+    check(poll_fault(events, got))?
+}
+
+/// The errno that `got` means to someone who waited for `events`, or 0 to go on.
+priv fn poll_fault(events: i32, got: i32) -> i32 {
+    if got == 0 { return std.os.ETIMEDOUT }
+    if got & POLLNVAL != 0 { return std.os.EBADF }
+    // A peer that hung up may have left bytes behind, so reading goes on while there are any.
+    if events & POLLIN != 0 && got & POLLIN != 0 { return 0 }
+    if got & (POLLERR | POLLHUP) != 0 { return if events & POLLIN != 0 { std.os.ECONNRESET } else { std.os.EPIPE } }
+    if got & events == 0 { std.os.EIO } else { 0 }
+}
+
+/// Sends all of `bytes`. A closed peer fails `EPIPE`, without a signal.
+pub fn Socket.send_all(s: Socket, bytes: [u8], deadline: Deadline) needs { Ipc } fails { std.os.Errno } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        deadline.check()?
+        let n: u64 = 0
+        let code = Ipc.send(s.fd, bytes[at..], mut n)
+        if code == std.os.EAGAIN { wait(s.fd, POLLOUT, deadline)?; continue }
+        check(code)?
+        // Trying again after no progress could go on for ever.
+        if n == 0 { fail std.os.Errno { code: std.os.EIO } }
+        at += n
+    }
+}
+
+const CHUNK: u64 = 16384
+
+/// Reads one line into `line`, without its newline and replacing what it held. For protocols
+/// that answer one line per request: bytes after the newline are dropped. Fails `EMSGSIZE` past
+/// `max` bytes, `ETIMEDOUT` at the deadline and `ECONNRESET` when the peer closes first. It never
+/// takes in more than `max` bytes and a newline.
+pub fn Socket.read_line(s: Socket, mut line: std.bytes.Bytes, max: u64, deadline: Deadline) needs { Ipc } fails { std.os.Errno } {
+    line.clear()
+    let most = max.saturating_add(1)
+    loop {
+        deadline.check()?
+        let from = line.len()
+        // Below `most` here: a line that reached it without a newline has already failed.
+        let to = from + std.num.min(CHUNK, most - from)
+        line.resize(to, 0)
+        let n: u64 = 0
+        let spare: [u8] = line.slice_mut(from, to)
+        let code = Ipc.recv(s.fd, mut spare, mut n)
+        line.truncate(from + n)
+        if code == std.os.EAGAIN { wait(s.fd, POLLIN, deadline)?; continue }
+        check(code)?
+        if n == 0 { fail std.os.Errno { code: std.os.ECONNRESET } }
+        let end = std.bytes.find_byte(line, from, line.len(), '\n')
+        if end > max { fail std.os.Errno { code: std.os.EMSGSIZE } }
+        if end < line.len() { line.truncate(end); return }
+    }
+}
+
+/// What identifies a file's contents without reading them. All zero when it does not exist.
+@derive(Copy, Eq, Show)
+pub struct FileStat {
+    pub exists: bool = false
+    pub is_dir: bool = false
+    /// A regular file.
+    pub is_file: bool = false
+    pub dev: i64 = 0
+    pub ino: i64 = 0
+    pub mtime_ns: i64 = 0
+    pub ctime_ns: i64 = 0
+    pub size: i64 = 0
+}
+
+/// Follows symbolic links. A missing path is an answer, not a failure.
+pub fn stat(path: str) -> FileStat needs { Ipc } fails { std.os.Errno } {
+    let exists: i32 = 0
+    let out: [i64; 6] = [0, 0, 0, 0, 0, 0]
+    check(Ipc.stat(path, mut exists, mut out))?
+    if exists == 0 { FileStat {} } else { read_stat(out) }
+}
+
+priv fn read_stat(out: [i64]) -> FileStat {
+    let kind = out[5] & 0o170000
+    FileStat {
+        exists: true, is_dir: kind == 0o040000, is_file: kind == 0o100000
+        dev: out[0], ino: out[1], mtime_ns: out[2], ctime_ns: out[3], size: out[4]
+    }
+}
+
+/// Whether both name the same file, whatever it holds. Two missing files are the same.
+pub fn FileStat.same_file(a: FileStat, b: FileStat) -> bool {
+    a.exists == b.exists && a.dev == b.dev && a.ino == b.ino
+}
+
+/// A regular file's bytes, and what described it when it was opened.
+pub struct FileRead {
+    pub stat: FileStat
+    pub bytes: std.bytes.Bytes
+}
+
+const FIRST_READ: u64 = 4096
+
+/// Opens `path` once and reads it through that descriptor, so what was checked is what is read.
+/// Fails `EFBIG` past `limit` bytes, `EISDIR` for a directory and `EINVAL` for a pipe, a socket or
+/// a device, none of which can make it wait.
+pub fn read_file(path: str, limit: u64) -> FileRead needs { Ipc } fails { std.os.Errno } {
+    let fd: i32 = -1
+    let out: [i64; 6] = [0, 0, 0, 0, 0, 0]
+    check(Ipc.open_regular(path, mut fd, mut out))?
+    defer close_quiet(fd)
+    let stat = read_stat(out)
+    if stat.size > 0 && stat.size.to_u64() > limit { fail std.os.Errno { code: std.os.EFBIG } }
+    let most = limit.saturating_add(1)
+    let bytes = std.bytes.Bytes.new()
+    // One byte past the size, so that a file which has not grown ends without another resize.
+    let step = std.num.max(FIRST_READ, stat.size.to_u64() + 1)
+    loop {
+        let from = bytes.len()
+        let to = from + std.num.min(step, most - from)
+        bytes.resize(to, 0)
+        let n: u64 = 0
+        let spare: [u8] = bytes.slice_mut(from, to)
+        let code = Ipc.read(fd, mut spare, mut n)
+        bytes.truncate(from + n)
+        check(code)?
+        if n == 0 { return FileRead { stat, bytes } }
+        // The file grew after it was opened, or never told its size.
+        if bytes.len() > limit { fail std.os.Errno { code: std.os.EFBIG } }
+    }
+}
+
+priv fn close_quiet(fd: i32) needs { Ipc } { let _ = Ipc.close(fd) }
+
+const MAX_HOME: u64 = 4096
+
+/// The home directory in the user database, for when `$HOME` cannot be used. `.None` unless it is
+/// an absolute path.
+pub fn passwd_home() -> Option<str> needs { Ipc } {
+    let bytes = std.bytes.Bytes.zeroed(MAX_HOME)
+    let n: u64 = 0
+    let into: [u8] = bytes.slice_mut(0, MAX_HOME)
+    if Ipc.passwd_home(mut into, mut n) != 0 { return .None }
+    let home = bytes.to_str_range(0, n) catch { std.Malformed { .. } => { return .None } }
+    if home.starts_with("/") { .Some(home) } else { .None }
+}
+
+/// Whether `path` is a regular file this process may execute.
+pub fn is_executable(path: str) -> bool needs { Ipc } { Ipc.check_executable(path) == 0 }
+
+/// Starts `program` (a path, never searched for) in its own session with `argv`, `/dev/null` as
+/// its standard streams, default signals and no other descriptor of ours. An empty `cwd` keeps
+/// the current directory. Returns the child's pid, for `reap`; a program that could not be
+/// executed fails here.
+pub fn spawn_detached(program: str, argv: Vec<str>, cwd: str) -> i32 needs { Ipc } fails { std.os.Errno } {
+    let args = std.bytes.Bytes.new()
+    for a in argv {
+        args.push_str(a)
+        args.push_byte(0)
+    }
+    let pid: i32 = -1
+    check(Ipc.spawn(program, args, argv.len().to_i32(), cwd, mut pid))?
+    pid
+}
+
+/// A finished child. `status` is its exit code, or 128 plus the signal that ended it.
+@derive(Copy, Eq, Show)
+pub struct Reaped { pub pid: i32, pub status: i32 }
+
+/// Collects one finished child of this process, if any, without waiting.
+pub fn reap() -> Option<Reaped> needs { Ipc } fails { std.os.Errno } {
+    let pid: i32 = 0
+    let status: i32 = 0
+    check(Ipc.reap(mut pid, mut status))?
+    if pid > 0 { .Some(Reaped { pid, status }) } else { .None }
+}

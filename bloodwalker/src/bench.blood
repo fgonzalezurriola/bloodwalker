@@ -1,0 +1,109 @@
+namespace bloodwalker
+
+/// The fill of padded columns.
+const SPACE: std.text.Char = std.text.Char(32)
+
+const NOUNS: [str; 24] = [
+    "Browser", "Editor", "Terminal", "Settings", "Música", "Configuración", "Příkazový řádek", "Straße", "Viewer", "Manager",
+    "Studio", "Player", "Monitor", "Calculator", "Calendar", "Files", "Notes", "Mail", "Archive", "Camera", "Weather",
+    "Network", "Printer", "東京 Maps",
+]
+const VERBS: [str; 16] = [
+    "Fix", "Refactor", "Review", "Launch", "Debug", "Añadir", "Implement", "Explain", "Rename", "Port", "Benchmark", "Design",
+    "Remove", "Update", "Přidat", "Test",
+]
+const PLACES: [str; 12] = [
+    "bloodwalker", "motor-blood", "t3code", "niri", "noctalia", "dotfiles", "webApp", "api_server", "kernel", "docs", "infra", "game",
+]
+
+/// A mixed corpus of app-like and thread-like items, the same for the same `n`.
+priv fn bench_items(n: u64) -> Vec<blood_fff.IndexItem> {
+    let state: u64 = 0x2545F4914F6CDD1D
+    let items = Vec.with_capacity<blood_fff.IndexItem>(n)
+    for i in 0..n {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        let noun: view str = NOUNS[(state >> 8) % 24]
+        let verb: view str = VERBS[(state >> 16) % 16]
+        let place: view str = PLACES[(state >> 24) % 12]
+        let other: view str = NOUNS[(state >> 32) % 24]
+        let app = i % 3 == 0
+        items.push(blood_fff.IndexItem {
+            id: "bench:$i"
+            title: if app { "$noun $other ${i % 97}" } else { "$verb the $noun ${other}View in $place #$i" }
+            subtitle: if app { "A simple $noun for your desktop" } else { place.to_owned() }
+            keywords: if app { "$other;$verb;utility" } else { place.to_owned() }
+            kind: if app { 0 } else { 1 }
+            frecency: ((state >> 40) % 8).to_f64()
+            recency: ((state >> 48) % 7).to_u32()
+        })
+    }
+    items
+}
+
+/// Labelled queries, from the widest match to none at all. `run_bench` adds a whole title.
+const BENCH_QUERIES: [(str, str); 11] = [
+    ("empty", ""),
+    ("1 char", "e"),
+    ("2 chars", "te"),
+    ("short", "edit"),
+    ("word", "terminal"),
+    ("fuzzy", "rftvw"),
+    ("multi-token", "fix browser niri"),
+    ("non-ASCII", "configuración přidat"),
+    ("CJK", "東京"),
+    ("phrase", "'the terminal"),
+    ("miss", "zzqxjkvw"),
+]
+
+priv fn percentile(sorted: Vec<u64>, percent: u64) -> u64 { sorted[std.num.min(sorted.len() * percent / 100, sorted.len() - 1)] }
+
+priv fn push_ms(mut out: str, ns: u64) {
+    let cell = std.text.fmt_f64_fixed(ns.to_f64() / 1_000_000.0, 3)
+    std.text.push_pad_start(mut out, cell, 9, SPACE)
+}
+
+/// Times `iters` searches of each query over `n` items and returns the report.
+pub fn run_bench(n: u64, iters: u64) -> str {
+    let items = bench_items(n)
+    let queries: Vec<(str, str)> = [(q.0.clone(), q.1.clone()) for q in BENCH_QUERIES]
+    queries.push(("long title", items[n / 2].title.clone()))
+    let began = std.perf.now_ns()
+    let corpus = blood_fff.Corpus.build(move items)
+    let built = std.perf.now_ns() - began
+    let out = "$n items, $iters iterations per query, limit ${blood_fff.DEFAULT_LIMIT}, times in ms\nindex build"
+    push_ms(mut out, built)
+    out.push("\n\nquery             p50      p95      p99      max  matches  allocs\n")
+    let scratch = blood_fff.SearchScratch.new()
+    let results = blood_fff.SearchResults {}
+    let options = blood_fff.SearchOptions {}
+    let all: Vec<u64> = []
+    let times: Vec<u64> = []
+    for q in queries {
+        for _ in 0..3 { corpus.search(q.1, options, mut scratch, mut results) }
+        times.clear()
+        times.reserve(iters)
+        let allocs = std.perf.heap_allocs()
+        for _ in 0..iters {
+            let t = std.perf.now_ns()
+            corpus.search(q.1, options, mut scratch, mut results)
+            times.push(std.perf.now_ns() - t)
+        }
+        allocs = std.perf.heap_allocs() - allocs
+        for t in times { all.push(t) }
+        push_times(mut out, q.0, mut times)
+        std.text.push_u64_pad_start(mut out, results.total, 9, SPACE)
+        std.text.push_u64_pad_start(mut out, allocs, 8, SPACE)
+        out.push("\n")
+    }
+    push_times(mut out, "all", mut all)
+    out.push("\n")
+    out
+}
+
+priv fn push_times(mut out: str, label: str, mut times: Vec<u64>) {
+    times.sort_u64()
+    std.text.push_pad_end(mut out, label, 12, SPACE)
+    for p in [50u64, 95, 99, 100] { push_ms(mut out, percentile(times, p)) }
+}

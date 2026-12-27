@@ -1,0 +1,1578 @@
+namespace blood_fff
+
+const MATCH: i32 = 16
+const BONUS_FIELD_START: i32 = 10
+const BONUS_WORD: i32 = 8
+const BONUS_CAMEL: i32 = 6
+const BONUS_WHOLE_FIELD: i32 = 20
+/// Added for the 2nd, 3rd and every later unit of a consecutive run.
+const STREAK_2: i32 = 4
+const STREAK_3: i32 = 8
+const STREAK_4: i32 = 12
+/// A gap of `g` skipped units costs `min(GAP_START + g - 1, GAP_MAX)`. The cap stays under `MATCH`,
+/// so every alignment scores above zero.
+const GAP_START: i32 = 3
+const GAP_MAX: i32 = 12
+const NEVER: i32 = -268435456
+const WEIGHTS: [i32; 3] = [4, 2, 3]
+const FIELD_ORDER: [u64; 3] = [0, 2, 1]
+
+/// Best scores of alignments that end on one unit, by length of the run they end with
+/// (`s4` means four or more).
+@derive(Copy)
+struct Cell { s1: i32 = NEVER, s2: i32 = NEVER, s3: i32 = NEVER, s4: i32 = NEVER }
+
+@inline
+fn Cell.best(c: Cell) -> i32 { max32(max32(c.s1, c.s2), max32(c.s3, c.s4)) }
+
+@inline
+priv fn max32(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+@derive(Copy)
+struct Token { from: u64, len: u64, mask: u64, wide: bool }
+
+@derive(Copy)
+struct HeapEntry { head: u64, tie: u64, index: u32 }
+
+@inline
+fn HeapEntry.under(a: HeapEntry, b: HeapEntry) -> bool {
+    a.head < b.head || (a.head == b.head && a.tie < b.tie)
+}
+
+/// Working storage for searches. Once warm, a search allocates nothing.
+pub struct SearchScratch {
+    priv units: Vec<FoldUnit> = []
+    priv query: Vec<u32> = []
+    priv query_u8: Vec<u8> = []
+    priv tokens: Vec<Token> = []
+    priv tok_ranks: Vec<u8> = []
+    /// Per query unit, the first and last hay positions any alignment can use.
+    priv first: Vec<u32> = []
+    priv last: Vec<u32> = []
+    /// Alternating DP rows for score-only alignment.
+    priv row_a: Vec<Cell> = []
+    priv row_b: Vec<Cell> = []
+    /// Full DP table used only when tracing highlights (`keep == true`).
+    priv cells: Vec<Cell> = []
+    /// Widened title buffer reused only during highlight traceback for compact fields.
+    priv tmp_hay: Vec<u32> = []
+    /// Hay positions of the alignment being highlighted.
+    priv picks: Vec<u64> = []
+    priv heap: Vec<HeapEntry> = []
+    priv phrase: bool = false
+    priv whole_wide: bool = false
+}
+
+pub fn SearchScratch.new() -> SearchScratch { SearchScratch {} }
+
+/// How one token fared in one field.
+@derive(Copy)
+struct FieldHit { field: u64, rank: u64, score: i32 }
+
+/// Result of classifying a token across the item's fields in weight order `[0, 2, 1]`.
+@derive(Copy)
+struct RankInfo { rank: u64, start_ord: u64, run_pos: u64 }
+
+/// Folds the query into `s.query` / `s.query_u8` and splits it into tokens. In phrase mode there
+/// is one token, spaces included. Otherwise tokens lie one space apart, so the whole buffer is the
+/// phrase that exact and prefix titles are compared with.
+priv fn parse_query(text: str, mut s: SearchScratch) {
+    s.units.clear()
+    s.query.clear()
+    s.query_u8.clear()
+    s.tokens.clear()
+    s.whole_wide = false
+    s.phrase = text.starts_with("'")
+    if s.phrase {
+        let rest: view str = text[1..]
+        fold_into(rest, MAX_QUERY_UNITS, mut s.units)
+        for u in s.units {
+            s.query.push(u.ch)
+            if u.ch >= 0x100 { s.whole_wide = true; s.query_u8.push(0) } else { s.query_u8.push(u.ch.to_u8()) }
+        }
+        if s.query.len() > 0 { push_token(mut s, 0) }
+        return
+    }
+    fold_words_into(text, MAX_QUERY_UNITS, mut s.units)
+    let from: u64 = 0
+    for i in 0..s.units.len() {
+        let ch = s.units[i].ch
+        if ch != ' ' {
+            if s.query.len() == from && from > 0 {
+                s.query.push(' ')
+                s.query_u8.push(32)
+                from += 1
+            }
+            s.query.push(ch)
+            if ch >= 0x100 { s.whole_wide = true; s.query_u8.push(0) } else { s.query_u8.push(ch.to_u8()) }
+        } else if s.query.len() > from {
+            push_token(mut s, from)
+            from = s.query.len()
+        }
+    }
+    if s.query.len() > from { push_token(mut s, from) }
+}
+
+priv fn push_token(mut s: SearchScratch, from: u64) {
+    let mask: u64 = 0
+    let wide = false
+    for i in from..s.query.len() {
+        let ch = s.query[i]
+        mask = mask | index_mask_bit(ch)
+        if ch >= 0x100 { wide = true }
+    }
+    s.tokens.push(Token { from, len: s.query.len() - from, mask, wide })
+}
+
+// ---------------------------------------------------------------------------
+// Slice helpers: compact [u8] (SIMD-accelerated) and wide [u32]
+// ---------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn starts_with_u8(hay: [u8], prefix: [u8]) -> bool {
+    let m = prefix.len()
+    if hay.len() < m { return false }
+    for i in 0..m {
+        if hay[i] != prefix[i] { return false }
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn starts_with_u32(hay: [u32], prefix: [u32]) -> bool {
+    let m = prefix.len()
+    if hay.len() < m { return false }
+    for i in 0..m {
+        if hay[i] != prefix[i] { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn is_subsequence_u8(hay: [u8], needle: [u8]) -> bool {
+    let m = needle.len()
+    let n = hay.len()
+    if m == 0 { return true }
+    if m > n { return false }
+    let k: u64 = 0
+    let want = needle[0]
+    let at: u64 = 0
+    while at + 32 <= n {
+        let v = std.simd.u8x32.load_slice(hay, at)
+        let lane_pos: u32 = 0
+        while lane_pos < 32 {
+            let mask = std.simd.boolx32.bitmask(v == std.simd.u8x32.splat(want)) >> lane_pos
+            if mask == 0 { break }
+            lane_pos += std.u32.trailing_zeros(mask) + 1
+            k += 1
+            if k == m { return true }
+            want = needle[k]
+        }
+        at += 32
+    }
+    if at + 16 <= n {
+        let v = std.simd.u8x16.load_slice(hay, at)
+        let lane_pos: u32 = 0
+        while lane_pos < 16 {
+            let mask = (std.simd.boolx16.bitmask(v == std.simd.u8x16.splat(want)) & 0xFFFF) >> lane_pos
+            if mask == 0 { break }
+            lane_pos += std.u32.trailing_zeros(mask) + 1
+            k += 1
+            if k == m { return true }
+            want = needle[k]
+        }
+        at += 16
+    }
+    for j in at..n {
+        if hay[j] == want {
+            k += 1
+            if k == m { return true }
+            want = needle[k]
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn find_run_u8(hay: [u8], needle: [u8], from: u64) -> u64 {
+    let n = hay.len()
+    let m = needle.len()
+    if m == 0 || m > n || from > n - m { return n }
+    let head = needle[0]
+    if m == 1 {
+        let at = from
+        let vh32 = std.simd.u8x32.splat(head)
+        while at + 32 <= n {
+            let mask = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(hay, at) == vh32)
+            if mask != 0 { return at + std.u32.trailing_zeros(mask).to_u64() }
+            at += 32
+        }
+        if at + 16 <= n {
+            let mask = std.simd.boolx16.bitmask(std.simd.u8x16.load_slice(hay, at) == std.simd.u8x16.splat(head)) & 0xFFFF
+            if mask != 0 { return at + std.u32.trailing_zeros(mask).to_u64() }
+            at += 16
+        }
+        for j in at..n {
+            if hay[j] == head { return j }
+        }
+        return n
+    }
+    let last_off = m - 1
+    let tail = needle[last_off]
+    let at = from
+    let vh32 = std.simd.u8x32.splat(head)
+    let vt32 = std.simd.u8x32.splat(tail)
+    while at + last_off + 32 <= n {
+        let mh = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(hay, at) == vh32)
+        let mt = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(hay, at + last_off) == vt32)
+        let cand = mh & mt
+        while cand != 0 {
+            let pos = at + std.u32.trailing_zeros(cand).to_u64()
+            let k: u64 = 1
+            while k < last_off && hay[pos + k] == needle[k] { k += 1 }
+            if k == last_off { return pos }
+            cand = cand & (cand - 1)
+        }
+        at += 32
+    }
+    if at + last_off + 16 <= n {
+        let mh = std.simd.boolx16.bitmask(std.simd.u8x16.load_slice(hay, at) == std.simd.u8x16.splat(head))
+        let mt = std.simd.boolx16.bitmask(std.simd.u8x16.load_slice(hay, at + last_off) == std.simd.u8x16.splat(tail))
+        let cand = mh & mt & 0xFFFF
+        while cand != 0 {
+            let pos = at + std.u32.trailing_zeros(cand).to_u64()
+            let k: u64 = 1
+            while k < last_off && hay[pos + k] == needle[k] { k += 1 }
+            if k == last_off { return pos }
+            cand = cand & (cand - 1)
+        }
+        at += 16
+    }
+    let limit = n - last_off
+    for pos in at..limit {
+        if hay[pos] == head && hay[pos + last_off] == tail {
+            let k: u64 = 1
+            while k < last_off && hay[pos + k] == needle[k] { k += 1 }
+            if k == last_off { return pos }
+        }
+    }
+    n
+}
+
+/// Finds `needle` whole in `hay` at or after `from`; `hay.len()` when absent.
+@overflow(wrap)
+priv fn find_run(hay: [u32], needle: [u32], from: u64) -> u64 {
+    let n = hay.len()
+    let m = needle.len()
+    if m == 0 || m > n || from > n - m { return n }
+    let head = needle[0]
+    if m == 1 {
+        for at in from..n {
+            if hay[at] == head { return at }
+        }
+        return n
+    }
+    let last_off = m - 1
+    let tail = needle[last_off]
+    let limit = n - last_off
+    for at in from..limit {
+        if hay[at] == head && hay[at + last_off] == tail {
+            let k: u64 = 1
+            while k < last_off && hay[at + k] == needle[k] { k += 1 }
+            if k == last_off { return at }
+        }
+    }
+    n
+}
+
+@overflow(wrap)
+priv fn is_subsequence(hay: [u32], needle: [u32]) -> bool {
+    let m = needle.len()
+    let n = hay.len()
+    if m == 0 { return true }
+    if m > n { return false }
+    let k: u64 = 0
+    let want = needle[0]
+    for j in 0..n {
+        if hay[j] == want {
+            k += 1
+            if k == m { return true }
+            want = needle[k]
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Scoring primitives & alignment fast paths
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn start_bonus(flags: [u8], at: u64) -> i32 {
+    if at == 0 { return BONUS_FIELD_START }
+    let f = flags[at]
+    if f == 0 { return 0 }
+    if f & WORD_START != 0 { BONUS_WORD } else { BONUS_CAMEL }
+}
+
+@inline
+priv fn streak_bonus(run: u64) -> i32 {
+    if run <= 1 { 0 } else if run == 2 { STREAK_2 } else if run == 3 { STREAK_3 } else { STREAK_4 }
+}
+
+@inline
+@overflow(wrap)
+priv fn gap_cost(skipped: u64) -> i32 {
+    if skipped == 0 { return 0 }
+    if skipped > 32 { return GAP_MAX }
+    let cost = GAP_START + skipped.to_i32() - 1
+    if cost < GAP_MAX { cost } else { GAP_MAX }
+}
+
+/// The score of an explicit alignment: `at[i]` is where query unit `i` landed. This is the
+/// definition the dynamic program maximises.
+priv fn score_alignment(flags: [u8], at: [u64]) -> i32 {
+    let total: i32 = 0
+    let run: u64 = 0
+    for i in 0..at.len() {
+        let adjacent = i > 0 && at[i] == at[i - 1] + 1
+        run = if adjacent { run + 1 } else { 1 }
+        if i > 0 && !adjacent { total -= gap_cost(at[i] - at[i - 1] - 1) }
+        total += MATCH + start_bonus(flags, at[i]) + streak_bonus(run)
+    }
+    total
+}
+
+/// Exact O(n) score for a 1-unit needle in `[u8]`.
+@inline
+@overflow(wrap)
+priv fn align1_u8(c0: u8, hay: [u8], flags: [u8]) -> Option<i32> {
+    let n = hay.len()
+    if n == 0 { return .None }
+    if hay[0] == c0 { return .Some(MATCH + BONUS_FIELD_START) }
+    let top: i32 = 0
+    for j in 1..n {
+        if hay[j] == c0 {
+            let f = flags[j]
+            if f & WORD_START != 0 { return .Some(MATCH + BONUS_WORD) }
+            let s = if f != 0 { MATCH + BONUS_CAMEL } else { MATCH }
+            if s > top { top = s }
+        }
+    }
+    if top > 0 { .Some(top) } else { .None }
+}
+
+/// Exact O(n) score for a 2-unit needle in `[u8]`, pure registers, zero scratch writes.
+@inline
+@overflow(wrap)
+priv fn align2_u8(c0: u8, c1: u8, hay: [u8], flags: [u8]) -> Option<i32> {
+    let n = hay.len()
+    if n < 2 { return .None }
+    let prev_c0: i32 = NEVER
+    let near: i32 = NEVER
+    let far: i32 = NEVER
+    let best: i32 = 0
+    for q in 0..n {
+        let ch = hay[q]
+        if ch == c1 {
+            let best_p = max32(prev_c0 + STREAK_2, max32(near, far))
+            if best_p > 0 {
+                let cand = best_p + MATCH + start_bonus(flags, q)
+                if cand > best { best = cand }
+            }
+        }
+        near -= 1
+        if prev_c0 > 0 {
+            near = max32(near, prev_c0 - GAP_START)
+            far = max32(far, prev_c0 - GAP_MAX)
+        }
+        prev_c0 = if ch == c0 { MATCH + start_bonus(flags, q) } else { NEVER }
+    }
+    if best > 0 { .Some(best) } else { .None }
+}
+
+/// Exact O(n) score for a 1-unit needle in `[u32]`.
+@inline
+@overflow(wrap)
+priv fn align1(c0: u32, hay: [u32], flags: [u8]) -> Option<i32> {
+    let n = hay.len()
+    if n == 0 { return .None }
+    if hay[0] == c0 { return .Some(MATCH + BONUS_FIELD_START) }
+    let top: i32 = 0
+    for j in 1..n {
+        if hay[j] == c0 {
+            let f = flags[j]
+            if f & WORD_START != 0 { return .Some(MATCH + BONUS_WORD) }
+            let s = if f != 0 { MATCH + BONUS_CAMEL } else { MATCH }
+            if s > top { top = s }
+        }
+    }
+    if top > 0 { .Some(top) } else { .None }
+}
+
+/// Exact O(n) score for a 2-unit needle in `[u32]`, pure registers, zero scratch writes.
+@inline
+@overflow(wrap)
+priv fn align2(c0: u32, c1: u32, hay: [u32], flags: [u8]) -> Option<i32> {
+    let n = hay.len()
+    if n < 2 { return .None }
+    let prev_c0: i32 = NEVER
+    let near: i32 = NEVER
+    let far: i32 = NEVER
+    let best: i32 = 0
+    for q in 0..n {
+        let ch = hay[q]
+        if ch == c1 {
+            let best_p = max32(prev_c0 + STREAK_2, max32(near, far))
+            if best_p > 0 {
+                let cand = best_p + MATCH + start_bonus(flags, q)
+                if cand > best { best = cand }
+            }
+        }
+        near -= 1
+        if prev_c0 > 0 {
+            near = max32(near, prev_c0 - GAP_START)
+            far = max32(far, prev_c0 - GAP_MAX)
+        }
+        prev_c0 = if ch == c0 { MATCH + start_bonus(flags, q) } else { NEVER }
+    }
+    if best > 0 { .Some(best) } else { .None }
+}
+
+@inline
+priv fn start_bonus_rel(flags: [u8], rx: u64, win_is_zero: bool) -> i32 {
+    if win_is_zero && rx == 0 { return BONUS_FIELD_START }
+    let f = flags[rx]
+    if f == 0 { return 0 }
+    if f & WORD_START != 0 { BONUS_WORD } else { BONUS_CAMEL }
+}
+
+@overflow(wrap)
+priv fn dp_step_u8(
+    want: u8, hay_w: [u8], flags_w: [u8], win_is_zero: bool,
+    up_from: u64, up_to: u64, from: u64, to: u64,
+    prev: [Cell], mut cur: [Cell],
+) requires to < hay_w.len() && to < flags_w.len() && up_to < prev.len() && to < cur.len() {
+    let near: i32 = NEVER
+    let far: i32 = NEVER
+    for rx in (up_from + 1)..from {
+        near -= 1
+        if rx >= up_from + 2 && rx - 2 <= up_to {
+            let b = prev[rx - 2].best()
+            near = max32(near, b - GAP_START)
+            far = max32(far, b - GAP_MAX)
+        }
+    }
+    for rx in from..=to {
+        near -= 1
+        if rx >= up_from + 2 && rx - 2 <= up_to {
+            let b = prev[rx - 2].best()
+            near = max32(near, b - GAP_START)
+            far = max32(far, b - GAP_MAX)
+        }
+        if hay_w[rx] != want {
+            cur[rx] = Cell {}
+            continue
+        }
+        let gain = MATCH + start_bonus_rel(flags_w, rx, win_is_zero)
+        let prev_c = if rx - 1 <= up_to { prev[rx - 1] } else { Cell {} }
+        cur[rx] = Cell {
+            s1: max32(near, far) + gain
+            s2: prev_c.s1 + gain + STREAK_2
+            s3: prev_c.s2 + gain + STREAK_3
+            s4: max32(prev_c.s3, prev_c.s4) + gain + STREAK_4
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn dp_last_u8(
+    want: u8, hay_w: [u8], flags_w: [u8], win_is_zero: bool,
+    up_from: u64, up_to: u64, from: u64, to: u64,
+    prev: [Cell],
+) -> i32 requires to < hay_w.len() && to < flags_w.len() && up_to < prev.len() {
+    let near: i32 = NEVER
+    let far: i32 = NEVER
+    for rx in (up_from + 1)..from {
+        near -= 1
+        if rx >= up_from + 2 && rx - 2 <= up_to {
+            let b = prev[rx - 2].best()
+            near = max32(near, b - GAP_START)
+            far = max32(far, b - GAP_MAX)
+        }
+    }
+    let top: i32 = NEVER
+    for rx in from..=to {
+        near -= 1
+        if rx >= up_from + 2 && rx - 2 <= up_to {
+            let b = prev[rx - 2].best()
+            near = max32(near, b - GAP_START)
+            far = max32(far, b - GAP_MAX)
+        }
+        if hay_w[rx] != want { continue }
+        let gain = MATCH + start_bonus_rel(flags_w, rx, win_is_zero)
+        let prev_c = if rx - 1 <= up_to { prev[rx - 1] } else { Cell {} }
+        let s1 = max32(near, far) + gain
+        let s2 = prev_c.s1 + gain + STREAK_2
+        let s3 = prev_c.s2 + gain + STREAK_3
+        let s4 = max32(prev_c.s3, prev_c.s4) + gain + STREAK_4
+        let best = max32(max32(s1, s2), max32(s3, s4))
+        if best > top { top = best }
+    }
+    top
+}
+
+/// Fast score-only alignment on compact `[u8]` fields.
+@inline(never)
+@overflow(wrap)
+priv fn align_score_u8(
+    needle: [u8], hay: [u8], flags: [u8],
+    mut first: Vec<u32>, mut last: Vec<u32>, mut row_a: Vec<Cell>, mut row_b: Vec<Cell>,
+) -> Option<i32> {
+    let m = needle.len()
+    let n = hay.len()
+    if m == 0 || m > n { return .None }
+    if m == 1 { return align1_u8(needle[0], hay, flags) }
+    if m == 2 { return align2_u8(needle[0], needle[1], hay, flags) }
+
+    if first.len() < m {
+        first.reserve(m - first.len())
+        for _ in first.len()..m { first.push(0) }
+    }
+    let k: u64 = 0
+    let want = needle[0]
+    for j in 0..n {
+        if hay[j] == want {
+            first[k] = j.to_u32()
+            k += 1
+            if k == m { break }
+            want = needle[k]
+        }
+    }
+    if k < m { return .None }
+
+    if last.len() < m {
+        last.reserve(m - last.len())
+        for _ in last.len()..m { last.push(0) }
+    }
+    let j = n
+    let back_want = needle[m - 1]
+    while k > 0 {
+        j -= 1
+        if hay[j] == back_want {
+            k -= 1
+            last[k] = j.to_u32()
+            if k > 0 { back_want = needle[k - 1] }
+        }
+    }
+
+    let win_start = first[0].to_u64()
+    let win_end = last[m - 1].to_u64()
+    if last[0] == first[0] && win_end == win_start + m - 1 {
+        let total: i32 = 0
+        for i in 0..m { total += MATCH + start_bonus(flags, win_start + i) + streak_bonus(i + 1) }
+        return .Some(total)
+    }
+
+    let win_len = win_end - win_start + 1
+    if row_a.len() < win_len {
+        row_a.reserve(win_len - row_a.len())
+        for _ in row_a.len()..win_len { row_a.push(Cell {}) }
+    }
+    if row_b.len() < win_len {
+        row_b.reserve(win_len - row_b.len())
+        for _ in row_b.len()..win_len { row_b.push(Cell {}) }
+    }
+
+    let hay_w = hay[win_start..win_end + 1]
+    let flags_w = flags[win_start..win_end + 1]
+    let win_is_zero = win_start == 0
+    let n0 = needle[0]
+    let rlast0 = last[0].to_u64() - win_start
+    for rx in 0..=rlast0 {
+        row_a[rx] = if hay_w[rx] == n0 { Cell { s1: MATCH + start_bonus_rel(flags_w, rx, win_is_zero) } } else { Cell {} }
+    }
+
+    for i in 1..(m - 1) {
+        let up_from = first[i - 1].to_u64() - win_start
+        let up_to = last[i - 1].to_u64() - win_start
+        let from = first[i].to_u64() - win_start
+        let to = last[i].to_u64() - win_start
+        if i % 2 == 1 {
+            dp_step_u8(needle[i], hay_w, flags_w, win_is_zero, up_from, up_to, from, to, row_a.view_of()[0..win_len], mut row_b.items.slice_mut(0, win_len))
+        } else {
+            dp_step_u8(needle[i], hay_w, flags_w, win_is_zero, up_from, up_to, from, to, row_b.view_of()[0..win_len], mut row_a.items.slice_mut(0, win_len))
+        }
+    }
+
+    let last_i = m - 1
+    let up_from = first[last_i - 1].to_u64() - win_start
+    let up_to = last[last_i - 1].to_u64() - win_start
+    let from = first[last_i].to_u64() - win_start
+    let to = win_len - 1
+    let top = if last_i % 2 == 1 {
+        dp_last_u8(needle[last_i], hay_w, flags_w, win_is_zero, up_from, up_to, from, to, row_a.view_of()[0..win_len])
+    } else {
+        dp_last_u8(needle[last_i], hay_w, flags_w, win_is_zero, up_from, up_to, from, to, row_b.view_of()[0..win_len])
+    }
+    .Some(top)
+}
+
+@overflow(wrap)
+priv fn dp_step(
+    want: u32, hay_w: [u32], flags_w: [u8], win_is_zero: bool,
+    up_from: u64, up_to: u64, from: u64, to: u64,
+    prev: [Cell], mut cur: [Cell],
+) requires to < hay_w.len() && to < flags_w.len() && up_to < prev.len() && to < cur.len() {
+    let near: i32 = NEVER
+    let far: i32 = NEVER
+    for rx in (up_from + 1)..from {
+        near -= 1
+        if rx >= up_from + 2 && rx - 2 <= up_to {
+            let b = prev[rx - 2].best()
+            near = max32(near, b - GAP_START)
+            far = max32(far, b - GAP_MAX)
+        }
+    }
+    for rx in from..=to {
+        near -= 1
+        if rx >= up_from + 2 && rx - 2 <= up_to {
+            let b = prev[rx - 2].best()
+            near = max32(near, b - GAP_START)
+            far = max32(far, b - GAP_MAX)
+        }
+        if hay_w[rx] != want {
+            cur[rx] = Cell {}
+            continue
+        }
+        let gain = MATCH + start_bonus_rel(flags_w, rx, win_is_zero)
+        let prev_c = if rx - 1 <= up_to { prev[rx - 1] } else { Cell {} }
+        cur[rx] = Cell {
+            s1: max32(near, far) + gain
+            s2: prev_c.s1 + gain + STREAK_2
+            s3: prev_c.s2 + gain + STREAK_3
+            s4: max32(prev_c.s3, prev_c.s4) + gain + STREAK_4
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn dp_last(
+    want: u32, hay_w: [u32], flags_w: [u8], win_is_zero: bool,
+    up_from: u64, up_to: u64, from: u64, to: u64,
+    prev: [Cell],
+) -> i32 requires to < hay_w.len() && to < flags_w.len() && up_to < prev.len() {
+    let near: i32 = NEVER
+    let far: i32 = NEVER
+    for rx in (up_from + 1)..from {
+        near -= 1
+        if rx >= up_from + 2 && rx - 2 <= up_to {
+            let b = prev[rx - 2].best()
+            near = max32(near, b - GAP_START)
+            far = max32(far, b - GAP_MAX)
+        }
+    }
+    let top: i32 = NEVER
+    for rx in from..=to {
+        near -= 1
+        if rx >= up_from + 2 && rx - 2 <= up_to {
+            let b = prev[rx - 2].best()
+            near = max32(near, b - GAP_START)
+            far = max32(far, b - GAP_MAX)
+        }
+        if hay_w[rx] != want { continue }
+        let gain = MATCH + start_bonus_rel(flags_w, rx, win_is_zero)
+        let prev_c = if rx - 1 <= up_to { prev[rx - 1] } else { Cell {} }
+        let s1 = max32(near, far) + gain
+        let s2 = prev_c.s1 + gain + STREAK_2
+        let s3 = prev_c.s2 + gain + STREAK_3
+        let s4 = max32(prev_c.s3, prev_c.s4) + gain + STREAK_4
+        let best = max32(max32(s1, s2), max32(s3, s4))
+        if best > top { top = best }
+    }
+    top
+}
+
+/// Fast score-only alignment on wide `[u32]` fields.
+@inline(never)
+@overflow(wrap)
+priv fn align_score(
+    needle: [u32], hay: [u32], flags: [u8],
+    mut first: Vec<u32>, mut last: Vec<u32>, mut row_a: Vec<Cell>, mut row_b: Vec<Cell>,
+) -> Option<i32> {
+    let m = needle.len()
+    let n = hay.len()
+    if m == 0 || m > n { return .None }
+    if m == 1 { return align1(needle[0], hay, flags) }
+    if m == 2 { return align2(needle[0], needle[1], hay, flags) }
+
+    if first.len() < m {
+        first.reserve(m - first.len())
+        for _ in first.len()..m { first.push(0) }
+    }
+    let k: u64 = 0
+    let want = needle[0]
+    for j in 0..n {
+        if hay[j] == want {
+            first[k] = j.to_u32()
+            k += 1
+            if k == m { break }
+            want = needle[k]
+        }
+    }
+    if k < m { return .None }
+
+    if last.len() < m {
+        last.reserve(m - last.len())
+        for _ in last.len()..m { last.push(0) }
+    }
+    let j = n
+    let back_want = needle[m - 1]
+    while k > 0 {
+        j -= 1
+        if hay[j] == back_want {
+            k -= 1
+            last[k] = j.to_u32()
+            if k > 0 { back_want = needle[k - 1] }
+        }
+    }
+
+    let win_start = first[0].to_u64()
+    let win_end = last[m - 1].to_u64()
+    if last[0] == first[0] && win_end == win_start + m - 1 {
+        let total: i32 = 0
+        for i in 0..m { total += MATCH + start_bonus(flags, win_start + i) + streak_bonus(i + 1) }
+        return .Some(total)
+    }
+
+    let win_len = win_end - win_start + 1
+    if row_a.len() < win_len {
+        row_a.reserve(win_len - row_a.len())
+        for _ in row_a.len()..win_len { row_a.push(Cell {}) }
+    }
+    if row_b.len() < win_len {
+        row_b.reserve(win_len - row_b.len())
+        for _ in row_b.len()..win_len { row_b.push(Cell {}) }
+    }
+
+    let hay_w = hay[win_start..win_end + 1]
+    let flags_w = flags[win_start..win_end + 1]
+    let win_is_zero = win_start == 0
+    let n0 = needle[0]
+    let rlast0 = last[0].to_u64() - win_start
+    for rx in 0..=rlast0 {
+        row_a[rx] = if hay_w[rx] == n0 { Cell { s1: MATCH + start_bonus_rel(flags_w, rx, win_is_zero) } } else { Cell {} }
+    }
+
+    for i in 1..(m - 1) {
+        let up_from = first[i - 1].to_u64() - win_start
+        let up_to = last[i - 1].to_u64() - win_start
+        let from = first[i].to_u64() - win_start
+        let to = last[i].to_u64() - win_start
+        if i % 2 == 1 {
+            dp_step(needle[i], hay_w, flags_w, win_is_zero, up_from, up_to, from, to, row_a.view_of()[0..win_len], mut row_b.items.slice_mut(0, win_len))
+        } else {
+            dp_step(needle[i], hay_w, flags_w, win_is_zero, up_from, up_to, from, to, row_b.view_of()[0..win_len], mut row_a.items.slice_mut(0, win_len))
+        }
+    }
+
+    let last_i = m - 1
+    let up_from = first[last_i - 1].to_u64() - win_start
+    let up_to = last[last_i - 1].to_u64() - win_start
+    let from = first[last_i].to_u64() - win_start
+    let to = win_len - 1
+    let top = if last_i % 2 == 1 {
+        dp_last(needle[last_i], hay_w, flags_w, win_is_zero, up_from, up_to, from, to, row_a.view_of()[0..win_len])
+    } else {
+        dp_last(needle[last_i], hay_w, flags_w, win_is_zero, up_from, up_to, from, to, row_b.view_of()[0..win_len])
+    }
+    .Some(top)
+}
+
+/// The best alignment score of `needle` in `hay`, or `.None` when it is no subsequence.
+/// With `keep`, `cells` ends up holding every row for `trace_alignment`; otherwise two are reused.
+@overflow(wrap)
+priv fn align(
+    needle: [u32], hay: [u32], flags: [u8], keep: bool,
+    mut first: Vec<u32>, mut last: Vec<u32>, mut cells: Vec<Cell>,
+) -> Option<i32> {
+    let m = needle.len()
+    let n = hay.len()
+    if m == 0 || m > n { return .None }
+    if !keep {
+        if m == 1 { return align1(needle[0], hay, flags) }
+        if m == 2 { return align2(needle[0], needle[1], hay, flags) }
+    }
+    first.clear()
+    let k: u64 = 0
+    let want0 = needle[0]
+    for j in 0..n {
+        if hay[j] == want0 {
+            first.push(j.to_u32())
+            k += 1
+            if k == m { break }
+            want0 = needle[k]
+        }
+    }
+    if k < m { return .None }
+    last.clear()
+    for _ in 0..m { last.push(0) }
+    let j = n
+    let back_want = needle[m - 1]
+    while k > 0 {
+        j -= 1
+        if hay[j] == back_want {
+            k -= 1
+            last[k] = j.to_u32()
+            if k > 0 { back_want = needle[k - 1] }
+        }
+    }
+    let rows: u64 = if keep { m } else { 2 }
+    if cells.len() < rows * n {
+        cells.reserve(rows * n - cells.len())
+        for _ in cells.len()..rows * n { cells.push(Cell {}) }
+    }
+
+    for x in first[0].to_u64()..=last[0].to_u64() {
+        cells[x] = if hay[x] == needle[0] { Cell { s1: MATCH + start_bonus(flags, x) } } else { Cell {} }
+    }
+    for i in 1..m {
+        let up = if keep { (i - 1) * n } else { ((i - 1) % 2) * n }
+        let row = if keep { i * n } else { (i % 2) * n }
+        let up_from = first[i - 1].to_u64()
+        let up_to = last[i - 1].to_u64()
+        let from = first[i].to_u64()
+        let want = needle[i]
+        let near: i32 = NEVER
+        let far: i32 = NEVER
+        for x in (up_from + 1)..=last[i].to_u64() {
+            near -= 1
+            if x >= up_from + 2 && x - 2 <= up_to {
+                let b = cells[up + x - 2].best()
+                near = max32(near, b - GAP_START)
+                far = max32(far, b - GAP_MAX)
+            }
+            if x < from { continue }
+            if hay[x] != want { cells[row + x] = Cell {}; continue }
+            let gain = MATCH + start_bonus(flags, x)
+            let prev = if x - 1 <= up_to { cells[up + x - 1] } else { Cell {} }
+            cells[row + x] = Cell {
+                s1: max32(near, far) + gain
+                s2: prev.s1 + gain + STREAK_2
+                s3: prev.s2 + gain + STREAK_3
+                s4: max32(prev.s3, prev.s4) + gain + STREAK_4
+            }
+        }
+    }
+    let base = if keep { (m - 1) * n } else { ((m - 1) % 2) * n }
+    let top: i32 = NEVER
+    for x in first[m - 1].to_u64()..=last[m - 1].to_u64() { top = max32(top, cells[base + x].best()) }
+    .Some(top)
+}
+
+/// Walks a kept `align` back from its best cell, pushing the hay position of each query unit,
+/// last unit first.
+@overflow(wrap)
+priv fn trace_alignment(needle_len: u64, hay_len: u64, flags: [u8], first: Vec<u32>, last: Vec<u32>, cells: Vec<Cell>, mut at: Vec<u64>) {
+    let i = needle_len - 1
+    let x = first[i].to_u64()
+    for y in first[i].to_u64()..=last[i].to_u64() {
+        if cells[i * hay_len + y].best() > cells[i * hay_len + x].best() { x = y }
+    }
+    let c = cells[i * hay_len + x]
+    let value = c.best()
+    let run: u64 = if value == c.s1 { 1 } else if value == c.s2 { 2 } else if value == c.s3 { 3 } else { 4 }
+    at.push(x)
+    while i > 0 {
+        let rest = value - MATCH - start_bonus(flags, x) - streak_bonus(run)
+        i -= 1
+        let up = i * hay_len
+        if run > 1 {
+            x -= 1
+            let p = cells[up + x]
+            run = if run == 2 { 1 } else if run == 3 { 2 } else if p.s3 == rest { 3 } else { 4 }
+        } else {
+            let y = x - 2
+            while cells[up + y].best() - gap_cost(x - y - 1) != rest || y > last[i].to_u64() { y -= 1 }
+            x = y
+            let p = cells[up + x]
+            rest = p.best()
+            run = if p.s1 == rest { 1 } else if p.s2 == rest { 2 } else if p.s3 == rest { 3 } else { 4 }
+        }
+        value = rest
+        at.push(x)
+    }
+}
+
+@overflow(wrap)
+priv fn best_run_from_u8(needle: [u8], hay: [u8], flags: [u8], first_pos: u64) -> Option<(u64, i32)> {
+    let n = hay.len()
+    let m = needle.len()
+    let at = first_pos
+    let found: Option<(u64, i32)> = .None
+    let top: i32 = NEVER
+    while at < n {
+        let score: i32 = 0
+        for k in 0..m { score += MATCH + start_bonus(flags, at + k) + streak_bonus(k + 1) }
+        if score > top { top = score; found = .Some((at, score)) }
+        at = find_run_u8(hay, needle, at + 1)
+    }
+    found
+}
+
+/// The start of the best-scoring whole occurrence of `needle` at or after `first_pos`, and its score.
+@overflow(wrap)
+priv fn best_run_from(needle: [u32], hay: [u32], flags: [u8], first_pos: u64) -> Option<(u64, i32)> {
+    let n = hay.len()
+    let m = needle.len()
+    let at = first_pos
+    let found: Option<(u64, i32)> = .None
+    let top: i32 = NEVER
+    while at < n {
+        let score: i32 = 0
+        for k in 0..m { score += MATCH + start_bonus(flags, at + k) + streak_bonus(k + 1) }
+        if score > top { top = score; found = .Some((at, score)) }
+        at = find_run(hay, needle, at + 1)
+    }
+    found
+}
+
+/// The start of the best-scoring whole occurrence of `needle`, and its score.
+priv fn best_run(needle: [u32], hay: [u32], flags: [u8]) -> Option<(u64, i32)> {
+    let at = find_run(hay, needle, 0)
+    best_run_from(needle, hay, flags, at)
+}
+
+/// The weighted score of a field whose best alignment is `raw`. Longer leftovers cost a little.
+@inline
+@overflow(wrap)
+priv fn weigh(raw: i32, field: u64, token_len: u64, field_len: u64) -> i32 {
+    let spare = std.num.min((field_len - token_len) >> 2, 8).to_i32()
+    let whole: i32 = if token_len == field_len { BONUS_WHOLE_FIELD } else { 0 }
+    (raw + whole - spare) * WEIGHTS[field]
+}
+
+/// Exact upper bound on the raw score of any alignment of `m >= 1` units.
+@inline
+@overflow(wrap)
+priv fn max_raw_for_len(m: u64) -> i32 {
+    if m == 1 { return 26 }
+    if m == 2 { return 54 }
+    if m == 3 { return 86 }
+    86 + (m.to_i32() - 3) * 36
+}
+
+/// Exact upper bound on `weigh(raw, field, token_len, field_len)` for any alignment in `field`.
+/// When `rank == 1` (fuzzy, no contiguous run), at least one gap is forced and `whole == 0`.
+@inline
+@overflow(wrap)
+priv fn field_ceiling(field: u64, token_len: u64, field_len: u64, rank: u64) -> i32 {
+    let raw = max_raw_for_len(token_len)
+    let spare = std.num.min((field_len - token_len) >> 2, 8).to_i32()
+    if rank == 1 {
+        let gap_loss: i32 = if token_len <= 1 { 0 } else if token_len == 2 { STREAK_2 + GAP_START } else if token_len == 3 { STREAK_3 + GAP_START } else { STREAK_4 + GAP_START }
+        return (raw - gap_loss - spare) * WEIGHTS[field]
+    }
+    let whole: i32 = if token_len == field_len { BONUS_WHOLE_FIELD } else { 0 }
+    (raw + whole - spare) * WEIGHTS[field]
+}
+
+@inline
+fn Corpus.field_chars_u8(c: Corpus, f: FieldRef) -> [u8] {
+    c.chars_u8.view_of()[f.from.to_u64()..f.from.to_u64() + f.len()]
+}
+
+@inline
+fn Corpus.field_flags_u8(c: Corpus, f: FieldRef) -> [u8] {
+    c.flags_u8.view_of()[f.from.to_u64()..f.from.to_u64() + f.len()]
+}
+
+@inline
+fn Corpus.field_chars_u32(c: Corpus, f: FieldRef) -> [u32] {
+    c.chars_u32.view_of()[f.from.to_u64()..f.from.to_u64() + f.len()]
+}
+
+@inline
+fn Corpus.field_flags_u32(c: Corpus, f: FieldRef) -> [u8] {
+    c.flags_u32.view_of()[f.from.to_u64()..f.from.to_u64() + f.len()]
+}
+
+/// Boolean existence check used when the item cannot enter the top-K heap (only `out.total` matters).
+@overflow(wrap)
+priv fn token_matches_any(
+    c: Corpus, row: view Row, t: Token, needle_u8: [u8], needle_u32: [u32], phrase: bool, prefilter: bool,
+) -> bool {
+    let m = t.len
+    for ord in 0..FIELDS {
+        let f = FIELD_ORDER[ord]
+        let field = row.fields[f]
+        let flen = field.len()
+        if prefilter && (field.mask & t.mask != t.mask || flen < m) { continue }
+        if field.is_wide() {
+            let hay = c.field_chars_u32(field)
+            if phrase {
+                if find_run(hay, needle_u32, 0) < flen { return true }
+            } else {
+                if is_subsequence(hay, needle_u32) { return true }
+            }
+        } else if !t.wide {
+            let hay = c.field_chars_u8(field)
+            if phrase {
+                if find_run_u8(hay, needle_u8, 0) < flen { return true }
+            } else {
+                if is_subsequence_u8(hay, needle_u8) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// 2 when the token occurs whole in some field, 1 when only as a subsequence, 0 when not at all.
+/// Scans in `FIELD_ORDER` (`[0, 2, 1]`) and returns the first qualifying `ord` and `run_pos`.
+@overflow(wrap)
+priv fn classify_token(
+    c: Corpus, row: view Row, t: Token, needle_u8: [u8], needle_u32: [u32], phrase: bool, prefilter: bool,
+) -> RankInfo {
+    let rank: u64 = 0
+    let first_sub_ord: u64 = FIELDS
+    let m = t.len
+    let unique1 = prefilter && m == 1 && is_unique_mask_bit(needle_u32[0])
+    for ord in 0..FIELDS {
+        let f = FIELD_ORDER[ord]
+        let field = row.fields[f]
+        let flen = field.len()
+        if prefilter && (field.mask & t.mask != t.mask || flen < m) { continue }
+        if unique1 { return RankInfo { rank: 2, start_ord: ord, run_pos: std.u64.MAX } }
+        if field.is_wide() {
+            let hay = c.field_chars_u32(field)
+            if phrase {
+                let pos = find_run(hay, needle_u32, 0)
+                if pos < flen { return RankInfo { rank: 2, start_ord: ord, run_pos: pos } }
+            } else {
+                if !is_subsequence(hay, needle_u32) { continue }
+                if m == 1 { return RankInfo { rank: 2, start_ord: ord, run_pos: std.u64.MAX } }
+                let pos = find_run(hay, needle_u32, 0)
+                if pos < flen { return RankInfo { rank: 2, start_ord: ord, run_pos: pos } }
+                if rank == 0 { rank = 1; first_sub_ord = ord }
+            }
+        } else if !t.wide {
+            let hay = c.field_chars_u8(field)
+            if phrase {
+                let pos = find_run_u8(hay, needle_u8, 0)
+                if pos < flen { return RankInfo { rank: 2, start_ord: ord, run_pos: pos } }
+            } else {
+                if !is_subsequence_u8(hay, needle_u8) { continue }
+                if m == 1 { return RankInfo { rank: 2, start_ord: ord, run_pos: std.u64.MAX } }
+                let pos = find_run_u8(hay, needle_u8, 0)
+                if pos < flen { return RankInfo { rank: 2, start_ord: ord, run_pos: pos } }
+                if rank == 0 { rank = 1; first_sub_ord = ord }
+            }
+        }
+    }
+    RankInfo { rank, start_ord: first_sub_ord, run_pos: std.u64.MAX }
+}
+
+/// The best field for a token among those that reach `rank`, pruning fields that cannot beat
+/// `max(hit.score, floor)`.
+@overflow(wrap)
+priv fn score_token(
+    c: Corpus, row: view Row, t: Token, needle_u8: [u8], needle_u32: [u32], rank: u64, phrase: bool,
+    floor: i32, start_ord: u64, first_run_pos: u64,
+    mut first: Vec<u32>, mut last: Vec<u32>, mut row_a: Vec<Cell>, mut row_b: Vec<Cell>,
+) -> FieldHit {
+    let hit = FieldHit { field: 0, rank, score: 0 }
+    let m = t.len
+    let head32 = needle_u32[0]
+    let head8 = needle_u8[0]
+    for ord in start_ord..FIELDS {
+        let f = FIELD_ORDER[ord]
+        let field = row.fields[f]
+        let flen = field.len()
+        if field.mask & t.mask != t.mask || flen < m { continue }
+        let best_so_far = max32(hit.score, floor)
+        let ceil = field_ceiling(f, m, flen, rank)
+        if ceil <= best_so_far { continue }
+
+        // A 1-char match at position 0 always achieves the exact raw maximum (MATCH + BONUS_FIELD_START).
+        if m == 1 && ord == start_ord && first_run_pos == 0 {
+            let score = weigh(MATCH + BONUS_FIELD_START, f, 1, flen)
+            if score > hit.score { hit.score = score; hit.field = f }
+            continue
+        }
+
+        if field.is_wide() {
+            let hay = c.field_chars_u32(field)
+            if hay[0] != head32 && ceil - 2 * WEIGHTS[f] <= best_so_far { continue }
+            let run_pos: u64 = 0
+            if rank == 2 {
+                if ord == start_ord && first_run_pos < flen {
+                    run_pos = first_run_pos
+                } else if phrase || m > 1 {
+                    run_pos = find_run(hay, needle_u32, 0)
+                    if run_pos >= flen { continue }
+                }
+            }
+            let flags = c.field_flags_u32(field)
+            let raw: Option<i32> = if phrase {
+                if best_run_from(needle_u32, hay, flags, run_pos) is .Some(r) { .Some(r.1) } else { .None }
+            } else {
+                align_score(needle_u32, hay, flags, mut first, mut last, mut row_a, mut row_b)
+            }
+            if raw is .Some(v) {
+                let score = weigh(v, f, m, flen)
+                if score > hit.score { hit.score = score; hit.field = f }
+            }
+        } else if !t.wide {
+            let hay = c.field_chars_u8(field)
+            if hay[0] != head8 && ceil - 2 * WEIGHTS[f] <= best_so_far { continue }
+            let run_pos: u64 = 0
+            if rank == 2 {
+                if ord == start_ord && first_run_pos < flen {
+                    run_pos = first_run_pos
+                } else if phrase || m > 1 {
+                    run_pos = find_run_u8(hay, needle_u8, 0)
+                    if run_pos >= flen { continue }
+                }
+            }
+            let flags = c.field_flags_u8(field)
+            let raw: Option<i32> = if phrase {
+                if best_run_from_u8(needle_u8, hay, flags, run_pos) is .Some(r) { .Some(r.1) } else { .None }
+            } else {
+                align_score_u8(needle_u8, hay, flags, mut first, mut last, mut row_a, mut row_b)
+            }
+            if raw is .Some(v) {
+                let score = weigh(v, f, m, flen)
+                if score > hit.score { hit.score = score; hit.field = f }
+            }
+        }
+    }
+    hit
+}
+
+priv fn class_rank(class: MatchClass) -> u64 {
+    match class { .All => 0, .Fuzzy => 1, .Substring => 2, .Prefix => 3, .Exact => 4 }
+}
+
+priv fn class_of(rank: u64) -> MatchClass {
+    match rank { 0 => .All, 1 => .Fuzzy, 2 => .Substring, 3 => .Prefix, _ => .Exact }
+}
+
+@inline
+priv fn push_heap(mut heap: Vec<HeapEntry>, entry: HeapEntry, limit: u64) {
+    if heap.len() < limit {
+        heap.push(entry)
+        sift_up(mut heap)
+    } else if heap[0].under(entry) {
+        heap[0] = entry
+        sift_down(mut heap, heap.len())
+    }
+}
+
+/// Fast path for empty queries (`tokens.len() == 0`).
+@overflow(wrap)
+priv fn search_empty(c: Corpus, options: SearchOptions, mut scratch: SearchScratch, mut out: SearchResults) {
+    let limit = options.limit
+    let kinds = options.kinds
+    for i in 0..c.rows.len() {
+        let row: view Row = c.rows[i]
+        if row.kind_bit & kinds == 0 { continue }
+        out.total += 1
+        if limit == 0 { continue }
+        if scratch.heap.len() < limit {
+            scratch.heap.push(HeapEntry { head: 0, tie: row.tie, index: i.to_u32() })
+            sift_up(mut scratch.heap)
+        } else if scratch.heap[0].tie < row.tie {
+            scratch.heap[0] = HeapEntry { head: 0, tie: row.tie, index: i.to_u32() }
+            sift_down(mut scratch.heap, scratch.heap.len())
+        }
+    }
+}
+
+/// Evaluates one candidate whose `title0_u8[i] == head_tag` during Phase 1 prefix pre-scan.
+@inline
+@overflow(wrap)
+priv fn try_prefix_hit(
+    c: Corpus, i: u64, t: Token, needle_u8: [u8], needle_u32: [u32],
+    head: u32, need: u64, phrase: bool, prefilter: bool, limit: u64, kinds: u64, all_kinds: bool,
+    mut scratch: SearchScratch, mut out: SearchResults,
+) {
+    if prefilter && c.masks[i] & need != need { return }
+    let row: view Row = c.rows[i]
+    if !all_kinds && row.kind_bit & kinds == 0 { return }
+    let title_f = row.fields[0]
+    let tlen = title_f.len()
+    let m = t.len
+    if tlen < m || row.title0 != head { return }
+    if prefilter && title_f.mask & need != need { return }
+    if m > 1 {
+        let ok = if title_f.is_wide() {
+            starts_with_u32(c.field_chars_u32(title_f), needle_u32)
+        } else if !t.wide {
+            starts_with_u8(c.field_chars_u8(title_f), needle_u8)
+        } else {
+            false
+        }
+        if !ok { return }
+    }
+    out.total += 1
+    let rank: u64 = if tlen == m { 4 } else { 3 }
+    let full = scratch.heap.len() >= limit
+    let min_rank: u64 = if full { scratch.heap[0].head >> 32 } else { 0 }
+    if full && rank < min_rank { return }
+    let floor: i32 = if full && rank == min_rank {
+        let min_e = scratch.heap[0]
+        let min_s = (min_e.head & 0xFFFF_FFFF).to_i32()
+        if row.tie > min_e.tie { min_s - 1 } else { min_s }
+    } else {
+        0
+    }
+    let hit = score_token(
+        c, row, t, needle_u8, needle_u32, 2, phrase, floor, 0, 0,
+        mut scratch.first, mut scratch.last, mut scratch.row_a, mut scratch.row_b,
+    )
+    if hit.score <= floor { return }
+    let entry = HeapEntry { head: (rank << 32) | hit.score.to_u64(), tie: row.tie, index: i.to_u32() }
+    push_heap(mut scratch.heap, entry, limit)
+}
+
+/// Fast path for single-token queries (including phrase mode and 1-char/2-char queries).
+@overflow(wrap)
+priv fn search_single(c: Corpus, options: SearchOptions, mut scratch: SearchScratch, mut out: SearchResults) {
+    let t = scratch.tokens[0]
+    let m = t.len
+    let needle_u32 = scratch.query.view_of()[0..m]
+    let needle_u8 = scratch.query_u8.view_of()[0..m]
+    let head = needle_u32[0]
+    let head_tag: u8 = if head >= 0xFF { 0xFF } else { head.to_u8() }
+    let phrase = scratch.phrase
+    let prefilter = options.prefilter
+    let limit = options.limit
+    let kinds = options.kinds
+    let all_kinds = !c.has_invalid_kind && kinds == std.u64.MAX
+    let need = t.mask
+    let unique1 = prefilter && m == 1 && is_unique_mask_bit(head)
+    let n = c.rows.len()
+    let title0 = c.title0_u8.view_of()
+    let masks = c.masks.view_of()
+
+    // Phase 1: SIMD scan of the 10 KB `title0_u8` array to collect all Prefix/Exact hits first.
+    // Whenever >= `limit` prefix hits exist, the heap is immediately finalized at rank >= 3 and
+    // Phase 2 avoids all scoring, DP, and `find_run` work on the rest of the corpus.
+    if limit > 0 {
+        let vtag = std.simd.u8x32.splat(head_tag)
+        let at: u64 = 0
+        while at + 32 <= n {
+            let mask = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(title0, at) == vtag)
+            while mask != 0 {
+                let i = at + std.u32.trailing_zeros(mask).to_u64()
+                try_prefix_hit(c, i, t, needle_u8, needle_u32, head, need, phrase, prefilter, limit, kinds, all_kinds, mut scratch, mut out)
+                mask = mask & (mask - 1)
+            }
+            at += 32
+        }
+        for i in at..n {
+            if title0[i] == head_tag {
+                try_prefix_hit(c, i, t, needle_u8, needle_u32, head, need, phrase, prefilter, limit, kinds, all_kinds, mut scratch, mut out)
+            }
+        }
+    }
+
+    // Phase 2A: heap is already full of Prefix/Exact hits (or limit == 0) — only count `out.total`.
+    if limit == 0 || scratch.heap.len() >= limit {
+        let total: u64 = 0
+        if unique1 {
+            if all_kinds {
+                for i in 0..n {
+                    if masks[i] & need == need { total += 1 }
+                }
+            } else {
+                for i in 0..n {
+                    if masks[i] & need == need && c.rows[i].kind_bit & kinds != 0 { total += 1 }
+                }
+            }
+        } else {
+            for i in 0..n {
+                if prefilter && masks[i] & need != need { continue }
+                let row: view Row = c.rows[i]
+                if !all_kinds && row.kind_bit & kinds == 0 { continue }
+                if prefilter && row.longest.to_u64() < m { continue }
+                if token_matches_any(c, row, t, needle_u8, needle_u32, phrase, prefilter) { total += 1 }
+            }
+        }
+        out.total = total
+        return
+    }
+
+    // Phase 2B: fewer than `limit` prefix hits; classify & score remaining non-prefix candidates.
+    for i in 0..n {
+        if prefilter && masks[i] & need != need { continue }
+        let row: view Row = c.rows[i]
+        if !all_kinds && row.kind_bit & kinds == 0 { continue }
+        if prefilter && row.longest.to_u64() < m { continue }
+
+        if title0[i] == head_tag {
+            let title_f = row.fields[0]
+            let is_prefix = title_f.len() >= m && row.title0 == head && (!prefilter || title_f.mask & need == need) && (
+                if m == 1 {
+                    true
+                } else if title_f.is_wide() {
+                    starts_with_u32(c.field_chars_u32(title_f), needle_u32)
+                } else if !t.wide {
+                    starts_with_u8(c.field_chars_u8(title_f), needle_u8)
+                } else {
+                    false
+                }
+            )
+            if is_prefix { continue }
+        }
+
+        let info = classify_token(c, row, t, needle_u8, needle_u32, phrase, prefilter)
+        if info.rank == 0 { continue }
+        out.total += 1
+
+        let full = scratch.heap.len() >= limit
+        let min_rank: u64 = if full { scratch.heap[0].head >> 32 } else { 0 }
+        if full && info.rank < min_rank { continue }
+
+        let floor: i32 = if full && info.rank == min_rank {
+            let min_e = scratch.heap[0]
+            let min_s = (min_e.head & 0xFFFF_FFFF).to_i32()
+            if row.tie > min_e.tie { min_s - 1 } else { min_s }
+        } else {
+            0
+        }
+        let hit = score_token(
+            c, row, t, needle_u8, needle_u32, info.rank, phrase, floor, info.start_ord, info.run_pos,
+            mut scratch.first, mut scratch.last, mut scratch.row_a, mut scratch.row_b,
+        )
+        if hit.score <= floor { continue }
+        let entry = HeapEntry { head: (info.rank << 32) | hit.score.to_u64(), tie: row.tie, index: i.to_u32() }
+        push_heap(mut scratch.heap, entry, limit)
+    }
+}
+
+/// Multi-token search (`tokens.len() >= 2`). Caches per-token ranks so each token is classified once.
+@overflow(wrap)
+priv fn search_multi(c: Corpus, options: SearchOptions, mut scratch: SearchScratch, mut out: SearchResults) {
+    let need: u64 = 0
+    let longest: u64 = 0
+    let tok_count = scratch.tokens.len()
+    for t in scratch.tokens {
+        need = need | t.mask
+        longest = std.num.max(longest, t.len)
+    }
+    if scratch.tok_ranks.len() < tok_count {
+        scratch.tok_ranks.reserve(tok_count - scratch.tok_ranks.len())
+        for _ in scratch.tok_ranks.len()..tok_count { scratch.tok_ranks.push(0) }
+    }
+    let phrase = scratch.phrase
+    let prefilter = options.prefilter
+    let limit = options.limit
+    let kinds = options.kinds
+    let whole_u32 = scratch.query.view_of()
+    let whole_u8 = scratch.query_u8.view_of()
+    let whole_len = whole_u32.len()
+    let whole_head = whole_u32[0]
+    let whole_wide = scratch.whole_wide
+
+    for i in 0..c.rows.len() {
+        if prefilter && c.masks[i] & need != need { continue }
+        let row: view Row = c.rows[i]
+        if row.kind_bit & kinds == 0 { continue }
+        if prefilter && row.longest.to_u64() < longest { continue }
+
+        let full = scratch.heap.len() >= limit
+        let min_rank: u64 = if limit == 0 { 5 } else if full { scratch.heap[0].head >> 32 } else { 0 }
+
+        if min_rank >= 3 {
+            let title_f = row.fields[0]
+            let is_prefix = title_f.len() >= whole_len && row.title0 == whole_head && (
+                if title_f.is_wide() {
+                    starts_with_u32(c.field_chars_u32(title_f), whole_u32)
+                } else if !whole_wide {
+                    starts_with_u8(c.field_chars_u8(title_f), whole_u8)
+                } else {
+                    false
+                }
+            )
+            if !is_prefix {
+                let matched = for k in 0..tok_count {
+                    let t = scratch.tokens[k]
+                    let n32 = scratch.query.view_of()[t.from..t.from + t.len]
+                    let n8 = scratch.query_u8.view_of()[t.from..t.from + t.len]
+                    if !token_matches_any(c, row, t, n8, n32, phrase, prefilter) { break false }
+                } else { true }
+                if matched { out.total += 1 }
+                continue
+            }
+        }
+
+        let rank: u64 = 2
+        let matched = for k in 0..tok_count {
+            let t = scratch.tokens[k]
+            let n32 = scratch.query.view_of()[t.from..t.from + t.len]
+            let n8 = scratch.query_u8.view_of()[t.from..t.from + t.len]
+            let info = classify_token(c, row, t, n8, n32, phrase, prefilter)
+            if info.rank == 0 { break false }
+            scratch.tok_ranks[k] = info.rank.to_u8()
+            if info.rank < rank { rank = info.rank }
+        } else { true }
+        if !matched { continue }
+        out.total += 1
+        if limit == 0 { continue }
+        if rank == 2 {
+            let title_f = row.fields[0]
+            let tlen = title_f.len()
+            let is_prefix = tlen >= whole_len && row.title0 == whole_head && (
+                if title_f.is_wide() {
+                    starts_with_u32(c.field_chars_u32(title_f), whole_u32)
+                } else if !whole_wide {
+                    starts_with_u8(c.field_chars_u8(title_f), whole_u8)
+                } else {
+                    false
+                }
+            )
+            if is_prefix { rank = if tlen == whole_len { 4 } else { 3 } }
+        }
+        if full && rank < min_rank { continue }
+
+        let score: i32 = 0
+        for k in 0..tok_count {
+            let t = scratch.tokens[k]
+            let n32 = scratch.query.view_of()[t.from..t.from + t.len]
+            let n8 = scratch.query_u8.view_of()[t.from..t.from + t.len]
+            let r = scratch.tok_ranks[k].to_u64()
+            let hit = score_token(
+                c, row, t, n8, n32, r, phrase, 0, 0, std.u64.MAX,
+                mut scratch.first, mut scratch.last, mut scratch.row_a, mut scratch.row_b,
+            )
+            score += hit.score
+        }
+        let entry = HeapEntry { head: (rank << 32) | score.to_u64(), tie: row.tie, index: i.to_u32() }
+        push_heap(mut scratch.heap, entry, limit)
+    }
+}
+
+/// Finds the best `options.limit` items for `query`, best first, replacing what `out` held.
+///
+/// A leading `'` asks for the rest as one contiguous phrase. Otherwise every whitespace-separated
+/// token must match some field. Order: class, text score, frecency, recency, then id.
+pub fn Corpus.search(c: Corpus, query: str, options: SearchOptions, mut scratch: SearchScratch, mut out: SearchResults) {
+    out.matches.clear()
+    out.spans.clear()
+    out.total = 0
+    parse_query(query, mut scratch)
+    scratch.heap.clear()
+
+    let tok_count = scratch.tokens.len()
+    if tok_count == 0 {
+        search_empty(c, options, mut scratch, mut out)
+    } else if tok_count == 1 {
+        search_single(c, options, mut scratch, mut out)
+    } else {
+        search_multi(c, options, mut scratch, mut out)
+    }
+
+    // The root is the worst entry, so popping it to the back leaves the best in front.
+    let n = scratch.heap.len()
+    while n > 1 {
+        n -= 1
+        scratch.heap.swap(0, n)
+        sift_down(mut scratch.heap, n)
+    }
+    for e in scratch.heap {
+        out.matches.push(MatchResult { index: e.index.to_u64(), class: class_of(e.head >> 32), text_score: (e.head & 0xFFFF_FFFF).to_u32() })
+    }
+    if options.highlights && tok_count > 0 {
+        for m in mut out.matches {
+            m.spans_from = out.spans.len()
+            highlight(c, m.index, mut scratch, mut out.spans)
+            m.spans_to = out.spans.len()
+        }
+    }
+}
+
+/// Appends the merged title spans of item `index`, for the tokens whose best field is the title.
+@overflow(wrap)
+priv fn highlight(c: Corpus, index: u64, mut s: SearchScratch, mut spans: Vec<HighlightSpan>) {
+    let row: view Row = c.rows[index]
+    let title = row.fields[0]
+    let from = spans.len()
+    s.units.clear()
+    fold_into(c.items[index].title, MAX_FIELD_UNITS, mut s.units)
+    let widened = false
+    for k in 0..s.tokens.len() {
+        let t = s.tokens[k]
+        let n32 = s.query.view_of()[t.from..t.from + t.len]
+        let n8 = s.query_u8.view_of()[t.from..t.from + t.len]
+        let info = classify_token(c, row, t, n8, n32, s.phrase, true)
+        let hit = score_token(
+            c, row, t, n8, n32, info.rank, s.phrase, 0, info.start_ord, info.run_pos,
+            mut s.first, mut s.last, mut s.row_a, mut s.row_b,
+        )
+        if hit.field != 0 || hit.score == 0 { continue }
+        let hay: [u32] = if title.is_wide() {
+            c.field_chars_u32(title)
+        } else {
+            if !widened {
+                s.tmp_hay.clear()
+                for b in c.field_chars_u8(title) { s.tmp_hay.push(b.to_u32()) }
+                widened = true
+            }
+            s.tmp_hay.view_of()
+        }
+        let flags: [u8] = if title.is_wide() { c.field_flags_u32(title) } else { c.field_flags_u8(title) }
+        s.picks.clear()
+        if s.phrase {
+            if best_run(n32, hay, flags) is .Some(r) { for i in 0..t.len { s.picks.push(r.0 + i) } }
+        } else if align(n32, hay, flags, true, mut s.first, mut s.last, mut s.cells) is .Some(_) {
+            trace_alignment(t.len, hay.len(), flags, s.first, s.last, s.cells, mut s.picks)
+        }
+        for x in s.picks { spans.push(HighlightSpan { start: s.units[x].orig_start, end: s.units[x].orig_end }) }
+    }
+    merge_spans(mut spans, from)
+}
+
+/// Sorts `spans[from..]` and joins the ones that touch or overlap.
+priv fn merge_spans(mut spans: Vec<HighlightSpan>, from: u64) {
+    if spans.len() <= from + 1 { return }
+    let added: [HighlightSpan] = spans.items.slice_mut(from, spans.len())
+    added.sort_unstable_by { a, b => a.start.cmp(b.start) }
+    let keep = from
+    for i in (from + 1)..spans.len() {
+        let next = spans[i]
+        if next.start <= spans[keep].end {
+            if next.end > spans[keep].end { spans[keep].end = next.end }
+        } else {
+            keep += 1
+            spans[keep] = next
+        }
+    }
+    spans.truncate(keep + 1)
+}
+
+@overflow(wrap)
+priv fn sift_up(mut heap: Vec<HeapEntry>) {
+    let i = heap.len() - 1
+    while i > 0 {
+        let parent = (i - 1) >> 1
+        if !heap[i].under(heap[parent]) { return }
+        heap.swap(i, parent)
+        i = parent
+    }
+}
+
+@overflow(wrap)
+priv fn sift_down(mut heap: Vec<HeapEntry>, n: u64) {
+    let i: u64 = 0
+    loop {
+        let child = (i << 1) + 1
+        if child >= n { return }
+        if child + 1 < n && heap[child + 1].under(heap[child]) { child += 1 }
+        if !heap[child].under(heap[i]) { return }
+        heap.swap(i, child)
+        i = child
+    }
+}

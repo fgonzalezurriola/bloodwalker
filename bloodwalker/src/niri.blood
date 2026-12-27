@@ -1,0 +1,139 @@
+namespace bloodwalker
+
+pub struct NiriWindow {
+    pub id: u64
+    pub title: str
+    pub app_id: str
+    pub focused: bool
+    /// When it last had focus, in nanoseconds of niri's clock; 0 when unknown.
+    pub focused_at: u64 = 0
+}
+
+pub enum NiriError {
+    /// `$NIRI_SOCKET` is not set and no socket was given.
+    NoSocket
+    Io { code: i32 }
+    /// Niri answered with an error of its own.
+    Refused { message: str }
+    BadReply
+}
+
+pub fn NiriError.message(e: NiriError) -> str {
+    match e {
+        .NoSocket => "no niri socket (set NIRI_SOCKET or pass --niri-socket)"
+        .Io { code } => "niri socket: ${std.os.Errno { code }.message()}"
+        .Refused { message } => "niri refused: $message"
+        .BadReply => "niri sent a reply this version does not understand"
+    }
+}
+
+const MAX_REPLY: u64 = 4194304
+pub const NIRI_TIMEOUT_MS: u64 = 100
+
+/// Sends one request line and returns what `Ok` or `Err` held, as raw JSON.
+priv fn ask(socket: str, request: str) -> std.bytes.Bytes needs { blood_ipc_sys.Ipc } fails { NiriError } {
+    if socket.len() == 0 { fail .NoSocket }
+    let line = std.bytes.Bytes.new()
+    try {
+        let deadline = blood_ipc_sys.Deadline.after_ms(NIRI_TIMEOUT_MS)
+        let s = blood_ipc_sys.Socket.connect(socket, deadline)?
+        defer blood_ipc_sys.Socket.close(move s)
+        s.send_all(request, deadline)?
+        s.read_line(mut line, MAX_REPLY, deadline)?
+    } catch { std.os.Errno { code } => fail .Io { code } }
+    line
+}
+
+/// The value under `key` when that is the only member of the object at `c`, or `.None` when the
+/// only member is another. Niri writes its enums as one member, so any other number is refused.
+priv fn sole_member(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { NiriError, std.json.Bad } {
+    let members = c
+    let count: u64 = 0
+    while members.next_field()? is .Some(_) { count += 1 }
+    if count != 1 { fail .BadReply }
+    c.get_field(key)?
+}
+
+/// The value under `Ok`, or the failure an `Err` reply names. `line` must be one whole JSON value
+/// with nothing after it.
+priv fn open_reply(line: [u8]) -> std.json.Cursor fails { NiriError } {
+    try {
+        let end = std.json.skip_ws(line, 0)
+        std.json.skip_value(line, mut end)?
+        if std.json.skip_ws(line, end) != line.len() { fail .BadReply }
+        let reply = std.json.Cursor.new(line)
+        if sole_member(reply, "Err")? is .Some(why) { fail .Refused { message: why.as_str()? } }
+        reply.field("Ok")?
+    } catch {
+        std.json.Bad { .. } => fail .BadReply
+        e => fail e
+    }
+}
+
+/// Reads niri's reply to `"Windows"`.
+pub fn parse_windows(line: [u8]) -> Vec<NiriWindow> fails { NiriError } {
+    let ok = open_reply(line)?
+    let windows: Vec<NiriWindow> = []
+    try {
+        let .Some(list) = sole_member(ok, "Windows")? else { fail .BadReply }
+        while list.next_elem()? is .Some(w) {
+            let at: u64 = 0
+            if w.opt_field("focus_timestamp")? is .Some(t) {
+                at = t.u64_or("secs", 0)?.saturating_mul(1_000_000_000).saturating_add(t.u64_or("nanos", 0)?)
+            }
+            windows.push(NiriWindow {
+                id: w.field("id")?.as_u64()?
+                title: w.opt_str("title")? ?? ""
+                app_id: w.opt_str("app_id")? ?? ""
+                focused: w.field("is_focused")?.as_bool()?
+                focused_at: at
+            })
+        }
+    } catch {
+        std.json.Bad { .. } => fail .BadReply
+        e => fail e
+    }
+    windows
+}
+
+pub fn list_windows(socket: str) -> Vec<NiriWindow> needs { blood_ipc_sys.Ipc } fails { NiriError } {
+    parse_windows(ask(socket, "\"Windows\"\n")?)?
+}
+
+/// Whether `line` is niri's acknowledgement of an action.
+priv fn check_handled(line: [u8]) fails { NiriError } {
+    let ok = open_reply(line)?
+    let text = ok.as_str() catch { _ => fail .BadReply }
+    if text != "Handled" { fail .BadReply }
+}
+
+/// Focuses window `id` and checks that niri took the request.
+pub fn focus_window(socket: str, id: u64) needs { blood_ipc_sys.Ipc } fails { NiriError } {
+    check_handled(ask(socket, "{\"Action\":{\"FocusWindow\":{\"id\":$id}}}\n")?)?
+}
+
+/// Looks in `runtime_dir` for the only niri socket that answers. For shells started outside the
+/// compositor, and only when asked for: with several sessions, guessing would act on the wrong one.
+pub fn discover_socket(runtime_dir: str) -> Option<str> needs { blood_ipc_sys.Ipc, std.sys.Fs } {
+    let found: Option<str> = .None
+    if !runtime_dir.starts_with("/") { return .None }
+    let entries = std.sys.Fs.list(runtime_dir) catch { std.sys.IoError { .. } => { return .None } }
+    for e in entries {
+        if !e.name.starts_with("niri.") || !e.name.ends_with(".sock") { continue }
+        let path = std.path.join(runtime_dir, e.name)
+        if (try list_windows(path)).is_err() { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(path)
+    }
+    found
+}
+
+pub fn NiriWindow.to_entry(w: NiriWindow) -> Entry {
+    Entry {
+        id: "niri:${w.id}"
+        kind: .NiriWindow
+        title: if w.title.len() > 0 { w.title.clone() } else { w.app_id.clone() }
+        subtitle: w.app_id.clone()
+        action: .FocusWindow { id: w.id }
+    }
+}

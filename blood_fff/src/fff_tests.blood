@@ -1,0 +1,523 @@
+namespace blood_fff
+
+priv fn item(id: str, title: str) -> IndexItem { IndexItem { id: id.clone(), title: title.clone() } }
+
+/// Ids of the hits for `query`, best first.
+priv fn ids(c: Corpus, query: str, options: SearchOptions) -> Vec<str> {
+    let scratch = SearchScratch.new()
+    let out = SearchResults {}
+    c.search(query, options, mut scratch, mut out)
+    [c.item(m.index).id.clone() for m in out.matches]
+}
+
+/// The one title with its highlighted parts in brackets, or `-` when it does not match.
+/// Slicing traps when a span is off a character boundary.
+priv fn marked(title: str, query: str) -> str {
+    let c = Corpus.build([item("desktop:x", title)])
+    let scratch = SearchScratch.new()
+    let out = SearchResults {}
+    c.search(query, SearchOptions {}, mut scratch, mut out)
+    if out.matches.len() == 0 { return "-" }
+    let text = ""
+    let at: u64 = 0
+    for s in out.spans_of(0) {
+        text.push(title[at..s.start.to_u64()])
+        text.push("[")
+        text.push(title[s.start.to_u64()..s.end.to_u64()])
+        text.push("]")
+        at = s.end.to_u64()
+    }
+    text.push(title[at..])
+    text
+}
+
+priv fn folded(text: str) -> str {
+    let units: Vec<FoldUnit> = []
+    fold_into(text, 1000, mut units)
+    let out = ""
+    for u in units { out.push_scalar(u.ch) }
+    out
+}
+
+priv fn flag_marks(text: str) -> str {
+    let units: Vec<FoldUnit> = []
+    fold_into(text, 1000, mut units)
+    let out = ""
+    for u in units {
+        out.push(if u.flags & WORD_START != 0 { "W" } else if u.flags & CAMEL_START != 0 { "C" } else { "." })
+    }
+    out
+}
+
+test "decoder accepts every length and flags ill-formed bytes" {
+    let good: [u8] = "aé東😀"
+    assert decode_scalar(good, 0) == Scalar { cp: 'a', len: 1 }
+    assert decode_scalar(good, 1) == Scalar { cp: 0xE9, len: 2 }
+    assert decode_scalar(good, 3) == Scalar { cp: 0x6771, len: 3 }
+    assert decode_scalar(good, 6) == Scalar { cp: 0x1F600, len: 4 }
+    let bad: Vec<Vec<u8>> = [b"\xC0\xAF", b"\xED\xA0\x80", b"\xF4\x90\x80\x80", b"\xE0\x80\x80", b"\xE6\x9D", b"\x80", b"\xFF"]
+    for b in bad { assert decode_scalar(b, 0) == Scalar { cp: 0xFFFD, len: 1 } }
+}
+
+test "folding covers the listed languages" {
+    assert folded("ÁÉÍÓÚÜÑ áéíóúüñ") == "aeiouun aeiouun"
+    assert folded("ČŘŠŽÝĚŮĎŤŇ čřšžýěůďťň") == "crszyeudtn crszyeudtn"
+    assert folded("àâçèêëîïôùûÿß ÀÂÇÈÊËÎÏÔÙÛŸẞ") == "aaceeeiiouuyss aaceeeiiouuyss"
+    assert folded("Æsir Œuvre Þór Łódź Đakovo Øre") == "aesir oeuvre thor lodz dakovo ore"
+    assert folded("A\u{301}\u{327}b\tc") == "ab c"
+    assert folded("東京 Привет") == "東京 Привет"
+}
+
+test "folded units keep the original byte spans" {
+    let u: Vec<FoldUnit> = []
+    fold_into("áa\u{301}ß東", 100, mut u)
+    let spans = [(x.orig_start, x.orig_end) for x in u]
+    assert spans.len() == 5
+    assert spans[0].0 == 0 && spans[0].1 == 2
+    assert spans[1].0 == 2 && spans[1].1 == 5
+    assert spans[2].0 == 5 && spans[2].1 == 7 && u[2].ch == 's'
+    assert spans[3].0 == 5 && spans[3].1 == 7 && u[3].ch == 's'
+    assert spans[4].0 == 7 && spans[4].1 == 10
+}
+
+test "boundaries come from the original text" {
+    assert flag_marks("fooBar baz") == "W..C...W.."
+    assert flag_marks("XMLHttp") == "W..C..."
+    assert flag_marks("elÁrbol") == "W.C...."
+    assert flag_marks("a\u{301}Bc-d2") == "WC..WC"
+    assert flag_marks("東京 タワー") == "W..W.."
+}
+
+test "a unit cap never splits an expansion" {
+    let u: Vec<FoldUnit> = []
+    fold_into("aß", 2, mut u)
+    assert u.len() == 1
+}
+
+test "spaces do not use up the query's length" {
+    let c = Corpus.build([item("desktop:a", "abc"), item("desktop:q", "a qxyz")])
+    for gap in [" ".repeat(255), " ".repeat(5000), "\t\u{A0} ".repeat(200)] {
+        assert std.text.join(ids(c, "a${gap}qxyz", SearchOptions {}), " ") == "desktop:q"
+        assert std.text.join(ids(c, "${gap}a${gap}qxyz${gap}", SearchOptions {}), " ") == "desktop:q"
+    }
+    assert ids(c, " ".repeat(300), SearchOptions {}).len() == 2
+    let units: Vec<FoldUnit> = []
+    // A mark after a dropped space must not stretch the letter before it.
+    fold_words_into("  a  \u{301}b ", 10, mut units)
+    assert units.len() == 4 && units[0].orig_start == 2 && units[0].orig_end == 3 && units[2].ch == 'b'
+}
+
+test "mask bits stay in range and unsupported scalars add none" {
+    assert mask_bit('a') == 1 && mask_bit('z') == 1 << 25
+    assert mask_bit('0') == 1 << 26 && mask_bit('9') == 1 << 35
+    assert mask_bit('-') == 1 << 36 && mask_bit('\'') == 1 << 47
+    let others: Vec<u32> = [' ', '!', 0x6771, 0x1F600, std.u32.MAX]
+    for ch in others { assert mask_bit(ch) == 0 }
+}
+
+test "exact, prefix, word, camelCase, inner, then scattered" {
+    let c = Corpus.build([
+        item("t3:scatter", "c-xoxdxe"),
+        item("t3:inner", "xxcodexx yy"),
+        item("t3:camel", "visualCode"),
+        item("t3:word", "visual code"),
+        item("t3:prefix", "Codeium"),
+        item("t3:exact", "Code"),
+        item("t3:none", "terminal"),
+    ])
+    let got = ids(c, "code", SearchOptions {})
+    assert std.text.join(got, " ") == "t3:exact t3:prefix t3:word t3:camel t3:inner t3:scatter"
+}
+
+test "the title outweighs keywords, and keywords the subtitle" {
+    let c = Corpus.build([
+        IndexItem { id: "sub", title: "aaa", subtitle: "a browser b" },
+        IndexItem { id: "key", title: "aaa", keywords: "a browser b" },
+        IndexItem { id: "title", title: "a browser b" },
+    ])
+    assert std.text.join(ids(c, "browser", SearchOptions {}), " ") == "title key sub"
+}
+
+test "frecency breaks ties but never beats a better match" {
+    let c = Corpus.build([
+        IndexItem { id: "b", title: "Files" },
+        IndexItem { id: "a", title: "Files" },
+        IndexItem { id: "used", title: "Files", frecency: 3.0 },
+        IndexItem { id: "recent", title: "Files", recency: 4 },
+        IndexItem { id: "addict", title: "Profiles", frecency: 1.0e300 },
+    ])
+    assert std.text.join(ids(c, "files", SearchOptions {}), " ") == "used recent a b addict"
+    assert std.text.join(ids(c, "", SearchOptions {}), " ") == "addict used recent a b"
+}
+
+test "accents, combining marks, expansions and CJK highlight whole characters" {
+    assert marked("Configuración", "cion") == "Configura[ción]"
+    assert marked("Příliš žluťoučký", "zlutou") == "Příliš [žluťou]čký"
+    assert marked("Cafe\u{301} Bar", "café") == "[Cafe\u{301}] Bar"
+    assert marked("Straße", "strasse") == "[Straße]"
+    assert marked("Straße", "ras") == "St[raß]e"
+    assert marked("東京タワー", "京タ") == "東[京タ]ワー"
+    assert marked("Mañana", "manana") == "[Mañana]"
+    assert marked("Visual Studio Code", "vsc") == "[V]isual [S]tudio [C]ode"
+}
+
+test "phrase mode is contiguous" {
+    assert marked("a foo bar b", "'foo bar") == "a [foo bar] b"
+    assert marked("foo x bar", "'foo bar") == "-"
+    assert marked("fxoxo", "'foo") == "-"
+    assert marked("Ñandú Ágil", "'du ag") == "Ñan[dú Ág]il"
+    assert marked("anything", "'") == "anything"
+    assert marked("say 'foo' now", "''foo") == "say ['foo]' now"
+    assert marked("say foo now", "''foo") == "-"
+    let c = Corpus.build([item("2", "a foo bar"), item("1", "foo bar"), item("0", "foo bar b")])
+    assert std.text.join(ids(c, "'foo bar", SearchOptions {}), " ") == "1 0 2"
+}
+
+test "every token must match, in any field" {
+    let c = Corpus.build([
+        IndexItem { id: "both", title: "Fix login", subtitle: "bloodwalker" },
+        IndexItem { id: "one", title: "Fix login", subtitle: "other" },
+        IndexItem { id: "whole", title: "login blood" },
+    ])
+    assert std.text.join(ids(c, "  blood   login ", SearchOptions {}), " ") == "whole both"
+    assert marked("login blood", "blood login") == "[login] [blood]"
+    assert ids(c, "   ", SearchOptions {}).len() == 3
+    assert ids(c, "\u{301}", SearchOptions {}).len() == 3
+}
+
+test "limit, kinds and total" {
+    let items = [IndexItem { id: "id$i", title: "note $i", kind: (i % 2).to_u32() } for i in 0u64..100]
+    let c = Corpus.build(move items)
+    let scratch = SearchScratch.new()
+    let out = SearchResults {}
+    c.search("note", SearchOptions { limit: 7 }, mut scratch, mut out)
+    assert out.matches.len() == 7 && out.total == 100
+    c.search("note", SearchOptions { limit: 7, kinds: 2 }, mut scratch, mut out)
+    assert out.total == 50
+    for m in out.matches { assert c.item(m.index).kind == 1 }
+    c.search("note", SearchOptions { limit: 0 }, mut scratch, mut out)
+    assert out.matches.len() == 0 && out.total == 100
+    assert ids(Corpus.build([]), "x", SearchOptions {}).len() == 0
+}
+
+test "a small limit returns the head of the full order" {
+    let r = Dice { state: 77 }
+    for _ in 0..40 {
+        let items = [IndexItem { id: "id$i", title: r.text(12), subtitle: r.text(8), frecency: r.below(4).to_f64() } for i in 0u64..60]
+        let c = Corpus.build(move items)
+        let query = r.text(3)
+        let all = ids(c, query, SearchOptions { limit: 1000 })
+        for k in [1u64, 5, 17] {
+            let some = ids(c, query, SearchOptions { limit: k })
+            assert some.len() == std.num.min(k, all.len())
+            for i in 0..some.len() { assert some[i] == all[i] }
+        }
+    }
+}
+
+/// A small deterministic generator (xorshift64).
+@derive(Copy)
+struct Dice { state: u64 }
+
+fn Dice.next(mut d: Dice) -> u64 {
+    d.state = d.state ^ (d.state << 13)
+    d.state = d.state ^ (d.state >> 7)
+    d.state = d.state ^ (d.state << 17)
+    d.state
+}
+
+fn Dice.below(mut d: Dice, n: u64) -> u64 { (d.next() >> 8) % n }
+
+const PIECES: [str; 28] = [
+    "a", "b", "c", "A", "B", "C", "1", "9", " ", "-", "_", "'", "!", "é", "Ñ", "ß", "ř", "Ž", "a\u{301}", "\u{30C}",
+    "東", "京", "Привет", "😀", "Æ", "ł", "ffi", "/",
+]
+
+/// Up to `n` pieces of mixed scripts, punctuation and combining marks.
+fn Dice.text(mut d: Dice, n: u64) -> str {
+    let out = ""
+    for _ in 0..d.below(n + 1) { out.push(PIECES[d.below(28)]) }
+    out
+}
+
+test "the prefilter loses no match and invents none" {
+    let r = Dice { state: 0x9E3779B97F4A7C15 }
+    let matched: u64 = 0
+    for round in 0u64..150 {
+        let items = [
+            IndexItem { id: "id$i", title: r.text(14), subtitle: r.text(8), keywords: r.text(8) } for i in 0u64..40
+        ]
+        let c = Corpus.build(move items)
+        for _ in 0..12 {
+            let query = r.text(5)
+            let on = ids(c, query, SearchOptions { limit: 1000 })
+            let off = ids(c, query, SearchOptions { limit: 1000, prefilter: false })
+            assert std.text.join(on, "|") == std.text.join(off, "|")
+            matched += on.len()
+        }
+    }
+    assert matched > 5000
+}
+
+test "every highlight falls on character boundaries, sorted and apart" {
+    let r = Dice { state: 4242 }
+    let scratch = SearchScratch.new()
+    let out = SearchResults {}
+    let seen: u64 = 0
+    for _ in 0..200 {
+        let items = [IndexItem { id: "id$i", title: r.text(14) } for i in 0u64..20]
+        let c = Corpus.build(move items)
+        c.search(r.text(4), SearchOptions {}, mut scratch, mut out)
+        for i in 0..out.matches.len() {
+            let title: view str = c.item(out.matches[i].index).title
+            let past: Option<u32> = .None
+            for s in out.spans_of(i) {
+                assert s.start < s.end && s.end.to_u64() <= title.len()
+                assert title.is_char_boundary(s.start.to_u64()) && title.is_char_boundary(s.end.to_u64())
+                if past is .Some(p) { assert s.start > p }
+                past = .Some(s.end)
+                seen += 1
+            }
+        }
+    }
+    assert seen > 200
+}
+
+/// The best score over every alignment, by trying them all.
+priv fn brute(needle: [u32], hay: [u32], flags: [u8], from: u64, mut at: Vec<u64>, mut top: Option<i32>) {
+    if at.len() == needle.len() {
+        let score = score_alignment(flags, at)
+        if !(top is .Some(t) && t >= score) { top = .Some(score) }
+        return
+    }
+    let want = needle[at.len()]
+    for x in from..hay.len() {
+        if hay[x] == want {
+            at.push(x)
+            brute(needle, hay, flags, x + 1, mut at, mut top)
+            at.truncate(at.len() - 1)
+        }
+    }
+}
+
+test "the dynamic program finds the best alignment" {
+    let r = Dice { state: 99 }
+    let first: Vec<u32> = []
+    let last: Vec<u32> = []
+    let cells: Vec<Cell> = []
+    let hits: u64 = 0
+    for round in 0u64..6000 {
+        let n = 1 + r.below(if round % 10 == 0 { 40 } else { 13 })
+        let letters = 2 + r.below(2)
+        // Long hays use a rarer second letter so that capped gaps are exercised.
+        let hay: Vec<u32> = [if n > 13 && r.below(6) != 0 { 'z' } else { 'a' + r.below(letters).to_u32() } for _ in 0..n]
+        let flags: Vec<u8> = [if r.below(4) == 0 { (1 + r.below(2)).to_u8() } else { 0 } for _ in 0..n]
+        let needle: Vec<u32> = ['a' + r.below(letters).to_u32() for _ in 0..1 + r.below(6)]
+        let at: Vec<u64> = []
+        let want: Option<i32> = .None
+        brute(needle, hay, flags, 0, mut at, mut want)
+        let got = align(needle, hay, flags, false, mut first, mut last, mut cells)
+        let kept = align(needle, hay, flags, true, mut first, mut last, mut cells)
+        assert got == want && kept == want
+        if kept is .Some(score) {
+            hits += 1
+            assert score > 0
+            let path: Vec<u64> = []
+            trace_alignment(needle.len(), hay.len(), flags, first, last, cells, mut path)
+            path.reverse()
+            assert path.len() == needle.len()
+            for i in 0..path.len() {
+                assert hay[path[i]] == needle[i]
+                if i > 0 { assert path[i] > path[i - 1] }
+            }
+            assert score_alignment(flags, path) == score
+        }
+    }
+    assert hits > 1000
+}
+
+test "fast-path aligners (1-char, 2-char, windowed u8/u32) match full DP" {
+    let r = Dice { state: 0xC0FFEE12345 }
+    let first: Vec<u32> = []
+    let last: Vec<u32> = []
+    let cells: Vec<Cell> = []
+    let row_a: Vec<Cell> = []
+    let row_b: Vec<Cell> = []
+    let hits: u64 = 0
+    for round in 0u64..4000 {
+        let n = 1 + r.below(if round % 8 == 0 { 48 } else { 14 })
+        let letters = 2 + r.below(2)
+        let hay32: Vec<u32> = [if n > 14 && r.below(5) != 0 { 'z' } else { 'a' + r.below(letters).to_u32() } for _ in 0..n]
+        let hay8: Vec<u8> = [ch.to_u8() for ch in hay32]
+        let flags: Vec<u8> = [if r.below(4) == 0 { (1 + r.below(2)).to_u8() } else { 0 } for _ in 0..n]
+        // Weight m == 1 and m == 2 heavily to hammer align1/align2 edge cases (including c0 == c1).
+        let m: u64 = if round % 3 == 0 { 2 } else if round % 5 == 0 { 1 } else { 1 + r.below(6) }
+        let needle32: Vec<u32> = ['a' + r.below(letters).to_u32() for _ in 0..m]
+        let needle8: Vec<u8> = [ch.to_u8() for ch in needle32]
+
+        let want = align(needle32, hay32, flags, true, mut first, mut last, mut cells)
+        let got32 = align_score(needle32, hay32, flags, mut first, mut last, mut row_a, mut row_b)
+        let got8 = align_score_u8(needle8, hay8, flags, mut first, mut last, mut row_a, mut row_b)
+        assert got32 == want && got8 == want
+        if m == 1 {
+            assert align1(needle32[0], hay32, flags) == want
+            assert align1_u8(needle8[0], hay8, flags) == want
+        }
+        if m == 2 {
+            assert align2(needle32[0], needle32[1], hay32, flags) == want
+            assert align2_u8(needle8[0], needle8[1], hay8, flags) == want
+        }
+        if want is .Some(raw) {
+            hits += 1
+            let is_contig = find_run(hay32, needle32, 0) < n
+            let rank: u64 = if is_contig { 2 } else { 1 }
+            for f in 0u64..FIELDS {
+                let w = weigh(raw, f, m, n)
+                let ceil = field_ceiling(f, m, n, rank)
+                assert w <= ceil
+                if hay32[0] != needle32[0] { assert w <= ceil - 2 * WEIGHTS[f] }
+            }
+        }
+    }
+    assert hits > 1000
+}
+
+test "SIMD u8 subsequence and find_run match u32 reference across chunk boundaries" {
+    let r = Dice { state: 0x517CC1B727220A95 }
+    for round in 0u64..1500 {
+        // Cover lengths around 0, 1, 15, 16, 17, 31, 32, 33, 48, 64, 80.
+        let n = if round < 100 { round } else { r.below(90) }
+        let hay32: Vec<u32> = ['a' + r.below(6).to_u32() for _ in 0..n]
+        let hay8: Vec<u8> = [ch.to_u8() for ch in hay32]
+        let m = 1 + r.below(8)
+        let needle32: Vec<u32> = ['a' + r.below(6).to_u32() for _ in 0..m]
+        let needle8: Vec<u8> = [ch.to_u8() for ch in needle32]
+        assert is_subsequence_u8(hay8, needle8) == is_subsequence(hay32, needle32)
+        let from = if n > 0 { r.below(n + 1) } else { 0 }
+        assert find_run_u8(hay8, needle8, from) == find_run(hay32, needle32, from)
+        assert find_run_u8(hay8, needle8, 0) == find_run(hay32, needle32, 0)
+    }
+}
+
+test "ASCII fast-path folding matches full scalar folding and whitespace table" {
+    for cp in 0u32..128 {
+        let std_ws = if std.text.Char.check(cp) is .Some(c) { std.text.is_whitespace(c) } else { false }
+        assert is_space(cp) == std_ws
+    }
+    let samples = [
+        "", "hello world", "XMLHttpRequest2", "fooBar_baz-99", "  \t\n\r\x0B\x0C abc ",
+        "Configuración", "Příkazový řádek", "Straße", "Æsir Œuvre Þór",
+        "Cafe\u{301} Bar", "東京 Maps", "A\u{301}Bc", "maps 東京 view", "aß",
+    ]
+    for s in samples {
+        let units: Vec<FoldUnit> = []
+        fold_into(s, MAX_FIELD_UNITS, mut units)
+        let cu8: Vec<u8> = []
+        let fu8: Vec<u8> = []
+        let cu32: Vec<u32> = []
+        let fu32: Vec<u8> = []
+        let ff = fold_field_into(s, MAX_FIELD_UNITS, mut cu8, mut fu8, mut cu32, mut fu32)
+        assert ff.field.len() == units.len()
+        if units.len() > 0 { assert ff.first_ch == units[0].ch } else { assert ff.first_ch == 0 }
+        for i in 0..units.len() {
+            let ch = if ff.field.is_wide() { cu32[ff.field.from.to_u64() + i] } else { cu8[ff.field.from.to_u64() + i].to_u32() }
+            let fl = if ff.field.is_wide() { fu32[ff.field.from.to_u64() + i] } else { fu8[ff.field.from.to_u64() + i] }
+            assert ch == units[i].ch && fl == units[i].flags
+        }
+    }
+}
+
+test "prefix pre-scan and wide storage respect limits, kinds >= 64, and prefilter equivalence" {
+    let r = Dice { state: 0xABCD1234EF567890 }
+    let items: Vec<IndexItem> = []
+    for i in 0u64..300 {
+        let kind: u32 = if i % 17 == 0 { 64 } else { (i % 3).to_u32() }
+        let title = if i % 5 == 0 { "Editor ${r.text(8)}" } else if i % 7 == 0 { "東京 ${r.text(6)}" } else { r.text(14) }
+        items.push(IndexItem { id: "id$i", title, subtitle: r.text(10), keywords: r.text(10), kind, frecency: r.below(6).to_f64(), recency: r.below(5).to_u32() })
+    }
+    let c = Corpus.build(move items)
+    let queries = ["e", "ed", "edit", "東京", "東", "'editor", "ab", "rft", "e a", ""]
+    for q in queries {
+        let all_on = ids(c, q, SearchOptions { limit: 1000, prefilter: true })
+        let all_off = ids(c, q, SearchOptions { limit: 1000, prefilter: false })
+        assert std.text.join(all_on, "|") == std.text.join(all_off, "|")
+        for k in [0u64, 1, 5, 17, 64] {
+            let s1 = SearchScratch.new()
+            let o1 = SearchResults {}
+            c.search(q, SearchOptions { limit: k, prefilter: true }, mut s1, mut o1)
+            let s2 = SearchScratch.new()
+            let o2 = SearchResults {}
+            c.search(q, SearchOptions { limit: k, prefilter: false }, mut s2, mut o2)
+            assert o1.total == o2.total && o1.total == all_on.len()
+            assert o1.matches.len() == o2.matches.len()
+            for j in 0..o1.matches.len() {
+                assert o1.matches[j].index == o2.matches[j].index
+                assert o1.matches[j].class == o2.matches[j].class
+                assert o1.matches[j].text_score == o2.matches[j].text_score
+                assert c.item(o1.matches[j].index).id == all_on[j]
+            }
+        }
+    }
+}
+
+test "a warm search allocates nothing" {
+    let r = Dice { state: 5 }
+    let items = [IndexItem { id: "id$i", title: r.text(20), subtitle: r.text(10) } for i in 0u64..2000]
+    let c = Corpus.build(move items)
+    let scratch = SearchScratch.new()
+    let out = SearchResults {}
+    let queries = ["a", "ab", "ac 9", "'ab", "", "éñ", "zzzz"]
+    for q in queries { c.search(q, SearchOptions {}, mut scratch, mut out) }
+    let before = std.perf.heap_allocs()
+    for q in queries { c.search(q, SearchOptions {}, mut scratch, mut out) }
+    assert std.perf.heap_allocs() == before
+}
+
+test "frecency decays by half each half-life and ignores clock steps back" {
+    let s = FrecencyStore.new()
+    s.record("t3:x", 1000)?
+    assert s.score_at("t3:x", 1000) == 1.0
+    assert (s.score_at("t3:x", 1000 + 604800) - 0.5).abs() < 1.0e-9
+    assert s.score_at("t3:x", 0) == 1.0
+    s.record("t3:x", 1000 + 604800)?
+    assert (s.score_at("t3:x", 1000 + 604800) - 1.5).abs() < 1.0e-9
+    assert s.score_at("t3:other", 5) == 0.0
+    for _ in 0..3000 { s.record("t3:hot", 5)? }
+    assert s.score_at("t3:hot", 5) == MAX_FRECENCY
+}
+
+test "frecency takes only stable ids that fit a TSV line" {
+    let s = FrecencyStore.new()
+    for bad in ["", "desktop:", "Firefox", "niri:4", "clip:secret", "t3:a\tb", "t3:a\nb", "t3:a\x00b"] {
+        assert try { s.record(bad, 0)?; false } catch { BadId { .. } => true }
+    }
+    assert s.len() == 0
+}
+
+test "damaged frecency lines are skipped" {
+    let s = FrecencyStore.parse("# v1\nt3:a\t2.5\t10\nt3:b\tNaN\t10\nt3:c\t1\njunk\nt3:d\tinf\t1\nt3:e\t-4\t1\nbad:f\t1\t1\n")
+    assert s.len() == 1 && s.score_at("t3:a", 10) == 2.5
+}
+
+test "frecency survives a save, privately and without leftovers" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let t = std.r#test.TempDir.with_prefix("bw-frecency")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("data/bloodwalker/frecency.tsv")?
+        assert FrecencyStore.load(path)?.len() == 0
+        let s = FrecencyStore.new()
+        s.record("desktop:org.x.Ñ.desktop", 100)?
+        s.record("t3:abc", 200)?
+        s.record("t3:abc", 300)?
+        s.save(path, 300)?
+        s.save(path, 300)?
+        let back = FrecencyStore.load(path)?
+        assert back.len() == 2
+        assert back.score_at("t3:abc", 300) == s.score_at("t3:abc", 300)
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+        assert std.sys.Fs.list(std.path.parent(path)?)?.len() == 1
+        // What has decayed away is not written again.
+        s.save(path, 300 + 604800 * 20)?
+        assert FrecencyStore.load(path)?.len() == 0
+    }
+}

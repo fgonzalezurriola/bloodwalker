@@ -1,0 +1,158 @@
+namespace bloodwalker
+
+@derive(Copy, Eq, Show)
+pub enum ProviderKind { Desktop, T3Thread, NiriWindow }
+
+/// The kind's bit index in `blood_fff.SearchOptions.kinds`.
+pub fn ProviderKind.index(k: ProviderKind) -> u32 { match k { .Desktop => 0, .T3Thread => 1, .NiriWindow => 2 } }
+
+pub fn ProviderKind.bit(k: ProviderKind) -> u64 { 1 << k.index().to_u64() }
+
+pub fn ProviderKind.label(k: ProviderKind) -> str {
+    match k { .Desktop => "app", .T3Thread => "t3", .NiriWindow => "window" }
+}
+
+/// What activating an entry does.
+pub enum Action {
+    /// Starts `argv` in `cwd` (empty: ours), inside a terminal emulator when `terminal`.
+    Launch { argv: Vec<str>, cwd: str, terminal: bool }
+    /// Hands a `t3code://` link to T3 Code and brings its window forward.
+    OpenThread { url: str }
+    FocusWindow { id: u64 }
+}
+
+pub struct Entry {
+    pub id: str
+    pub kind: ProviderKind
+    pub title: str
+    pub subtitle: str = ""
+    pub keywords: str = ""
+    pub recency: u32 = 0
+    pub action: Action
+}
+
+/// Everything the launcher can show at one moment, with its search index. Never edited: a
+/// refresh builds another.
+pub struct Snapshot {
+    pub entries: Vec<Entry>
+    pub corpus: blood_fff.Corpus
+}
+
+/// Indexes `entries`, reading each one's use from `usage` as of unix time `now`.
+pub fn Snapshot.build(move entries: Vec<Entry>, usage: blood_fff.FrecencyStore, now: i64) -> Snapshot {
+    let items = [
+        blood_fff.IndexItem {
+            id: e.id.clone()
+            title: e.title.clone()
+            subtitle: e.subtitle.clone()
+            keywords: e.keywords.clone()
+            kind: e.kind.index()
+            frecency: usage.score_at(e.id, now)
+            recency: e.recency
+        } for e in entries
+    ]
+    Snapshot { entries, corpus: blood_fff.Corpus.build(move items) }
+}
+
+pub fn Snapshot.find(s: Snapshot, id: str) -> Option<view Entry> {
+    for i in 0..s.entries.len() {
+        if s.entries[i].id == id { return s.entries.get_view(i) }
+    }
+    .None
+}
+
+/// Where a typed query goes: which kinds, and the text left to match.
+pub struct Route {
+    pub kinds: u64
+    pub text: str
+}
+
+/// Reads the prefix: `$` for windows, `t:` or `@t` for T3 threads, otherwise everything.
+/// `@t` counts only as a whole word, so `@tom` is a plain query.
+pub fn route_query(typed: str) -> Route {
+    let q: view str = typed.trim_start_view()
+    if q.starts_with("$$") { return Route { kinds: ProviderKind.NiriWindow.bit(), text: q[1..].trim_start() } }
+    if q.starts_with("t:") { return Route { kinds: ProviderKind.T3Thread.bit(), text: q[2..].trim_start() } }
+    if q == "@t" || q.starts_with("@t ") { return Route { kinds: ProviderKind.T3Thread.bit(), text: q[2..].trim_start() } }
+    Route { kinds: ProviderKind.Desktop.bit() | ProviderKind.T3Thread.bit() | ProviderKind.NiriWindow.bit(), text: q.to_owned() }
+}
+
+/// A coarse age, newer is larger, so recency only separates otherwise equal matches.
+pub fn recency_bucket(age_secs: i64) -> u32 {
+    let hour: i64 = 3600
+    if age_secs < hour { return 6 }
+    if age_secs < 24 * hour { return 5 }
+    if age_secs < 72 * hour { return 4 }
+    if age_secs < 168 * hour { return 3 }
+    if age_secs < 720 * hour { return 2 }
+    if age_secs < 2160 * hour { 1 } else { 0 }
+}
+
+/// What the providers read from the environment, gathered once so tests can write their own.
+/// Every directory here is absolute, or empty when there is none to use.
+pub struct Session {
+    pub home: str = ""
+    /// `$XDG_DATA_HOME`, or its default under `home`.
+    pub data_home: str = ""
+    /// Lower-priority data directories, best first.
+    pub data_dirs: Vec<str> = []
+    pub path: str = ""
+    /// `$XDG_CURRENT_DESKTOP`, split.
+    pub desktops: Vec<str> = []
+    /// The messages locale, such as `es_CL.UTF-8`.
+    pub locale: str = ""
+    pub terminal: str = ""
+    pub runtime_dir: str = ""
+    pub niri_socket: str = ""
+}
+
+priv fn env(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty(name) ?? fallback.clone()
+}
+
+/// A variable that names a path. The base directory specification says to ignore relative
+/// paths, which would otherwise be looked up in the current directory.
+priv fn env_path(name: str) -> str needs { std.sys.Env } {
+    let dir = env(name)
+    if dir.starts_with("/") { dir } else { "" }
+}
+
+/// `rel` under `home`, or nothing without a home.
+priv fn under_home(home: str, rel: str) -> str { if home.starts_with("/") { std.path.join(home, rel) } else { "" } }
+
+/// Reads the environment. The user database stands in for a `$HOME` that is unset or relative.
+pub fn Session.from_env() -> Session needs { blood_ipc_sys.Ipc, std.sys.Env } {
+    let home = env_path("HOME")
+    if home.len() == 0 { home = blood_ipc_sys.passwd_home() ?? "" }
+    Session.with_home(home)
+}
+
+/// The session of a user whose home is `home`. Without an absolute one there are no directories
+/// under it either, so nothing of the user's is read or written.
+pub fn Session.with_home(home: str) -> Session needs { std.sys.Env } {
+    let data_home = env_path("XDG_DATA_HOME")
+    if data_home.len() == 0 { data_home = under_home(home, ".local/share") }
+    let dirs: Vec<str> = []
+    let listed = env_or("XDG_DATA_DIRS", "/usr/local/share:/usr/share").split(":")
+    // Flatpak normally adds its export directories itself; they come last when it did not.
+    listed.push(under_home(home, ".local/share/flatpak/exports/share"))
+    listed.push("/var/lib/flatpak/exports/share")
+    for d in listed {
+        let dir = d.trim_matches(" ")
+        while dir.len() > 1 && dir.ends_with("/") { let kept = dir[0..dir.len() - 1].clone(); dir = kept }
+        if dir.starts_with("/") && dir != data_home && !dirs.contains(dir) { dirs.push(dir.clone()) }
+    }
+    Session {
+        home: if home.starts_with("/") { home.clone() } else { "" }
+        data_home
+        data_dirs: dirs
+        path: env_or("PATH", "/usr/local/bin:/usr/bin:/bin")
+        desktops: [d.clone() for d in env("XDG_CURRENT_DESKTOP").split(":") if d.len() > 0]
+        locale: env_or("LC_ALL", env_or("LC_MESSAGES", env("LANG")))
+        terminal: env("TERMINAL")
+        runtime_dir: env_path("XDG_RUNTIME_DIR")
+        niri_socket: env_path("NIRI_SOCKET")
+    }
+}

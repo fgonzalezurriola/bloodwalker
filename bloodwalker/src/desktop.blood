@@ -1,0 +1,477 @@
+namespace bloodwalker
+
+/// An application from a `.desktop` file, ready to launch.
+pub struct DesktopApp {
+    /// The desktop-file id, such as `org.gnome.Nautilus.desktop`.
+    pub id: str
+    pub path: str
+    pub name: str
+    pub generic_name: str
+    pub comment: str
+    pub keywords: str
+    pub argv: Vec<str>
+    pub work_dir: str
+    pub terminal: bool
+    pub try_exec: str
+}
+
+/// Why an `Exec` line is not launched.
+@derive(Copy, Eq, Show)
+pub enum ExecFault {
+    Empty
+    UnclosedQuote
+    /// A character the specification reserves appears outside quotes: the line expects a shell.
+    ReservedChar(u8)
+    TrailingEscape
+    /// Unknown or deprecated.
+    UnknownCode(u8)
+    /// A code that stands for several arguments, or none, inside a larger or quoted argument.
+    MisplacedCode(u8)
+    /// More than one of `%f %F %u %U`, of which the specification allows one.
+    RepeatedFileCode
+    /// The program itself holds a field code or a `=`.
+    BadProgram
+    /// Past one of the limits below.
+    TooLarge
+}
+
+/// Bounds on what an `Exec` line may come to. They hold before each piece is added, so a long
+/// `Name` behind many `%c` never takes up memory.
+const MAX_EXEC_RAW: u64 = 65536
+const MAX_EXEC_BYTES: u64 = 16384
+const MAX_ARG_BYTES: u64 = 4096
+const MAX_ARGS: u64 = 128
+const MAX_FIELD_CODES: u64 = 32
+
+@derive(Copy)
+pub struct BadExec { pub fault: ExecFault }
+
+/// What reading one file came to.
+pub enum Reading {
+    App(DesktopApp)
+    /// A valid file that is not to be shown: hidden, another type, or for another desktop.
+    Hidden
+    Malformed(str)
+}
+
+
+/// Undoes the escapes of a desktop entry string: `\s \n \t \r \\`. Others stay as written.
+priv fn unescape_value(raw: str) -> str {
+    let bytes: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] != '\\' || i + 1 == bytes.len() { out.push_byte(bytes[i]); i += 1; continue }
+        match bytes[i + 1] {
+            's' => out.push_byte(' ')
+            'n' => out.push_byte('\n')
+            't' => out.push_byte('\t')
+            'r' => out.push_byte('\r')
+            '\\' => out.push_byte('\\')
+            other => { out.push_byte('\\'); out.push_byte(other) }
+        }
+        i += 2
+    }
+    out.into_str_lossy()
+}
+
+/// One argument before field codes are expanded.
+struct Word {
+    text: std.bytes.Bytes
+    /// Some part was quoted, so the argument stands even when empty.
+    quoted: bool = false
+}
+
+priv fn is_reserved(b: u8) -> bool {
+    match b { '\'' | '>' | '<' | '~' | '|' | '&' | ';' | '$' | '*' | '?' | '#' | '(' | ')' | '`' => true, _ => false }
+}
+
+/// Splits an unescaped `Exec` value into arguments, honouring double quotes.
+priv fn split_exec(text: str) -> Vec<Word> fails { BadExec } {
+    let bytes: [u8] = text
+    let words: Vec<Word> = []
+    let word: Option<Word> = .None
+    let in_quote = false
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        i += 1
+        if !in_quote && (b == ' ' || b == '\t' || b == '\n') {
+            if std.mem.take(mut word) is .Some(w) { words.push(w) }
+            if words.len() > MAX_ARGS { fail BadExec { fault: .TooLarge } }
+            continue
+        }
+        let w = std.mem.take(mut word) ?? Word { text: std.bytes.Bytes.new() }
+        if b == '"' {
+            in_quote = !in_quote
+            w.quoted = true
+        } else if b == '\\' {
+            if i == bytes.len() { fail BadExec { fault: if in_quote { .UnclosedQuote } else { .TrailingEscape } } }
+            let next = bytes[i]
+            i += 1
+            let special = next == '"' || next == '`' || next == '$' || next == '\\'
+            // Inside quotes only those four are escapes. Outside, Wine writes `\\` and `\ `.
+            if in_quote && !special { w.text.push_byte('\\') }
+            w.text.push_byte(next)
+        } else if !in_quote && is_reserved(b) {
+            fail BadExec { fault: .ReservedChar(b) }
+        } else {
+            w.text.push_byte(b)
+        }
+        word = .Some(w)
+    }
+    if in_quote { fail BadExec { fault: .UnclosedQuote } }
+    if std.mem.take(mut word) is .Some(w) { words.push(w) }
+    words
+}
+
+/// What the field codes `%c`, `%i` and `%k` stand for.
+pub struct ExecContext { pub name: str = "", pub icon: str = "", pub path: str = "" }
+
+/// Arguments as they are expanded, and what they have used of the limits.
+struct Expansion { argv: Vec<str> = [], bytes: u64 = 0, codes: u64 = 0, file_codes: u64 = 0 }
+
+/// Counts one field code.
+fn Expansion.count_code(mut x: Expansion, code: u8) fails { BadExec } {
+    x.codes += 1
+    if x.codes > MAX_FIELD_CODES { fail BadExec { fault: .TooLarge } }
+    if is_file_code(code) { x.file_codes += 1 }
+    if x.file_codes > 1 { fail BadExec { fault: .RepeatedFileCode } }
+}
+
+/// Fails unless an argument of `len` bytes may grow by `more`.
+fn Expansion.check_room(x: Expansion, len: u64, more: u64) fails { BadExec } {
+    let size = len + more
+    if size > MAX_ARG_BYTES || x.bytes + size > MAX_EXEC_BYTES { fail BadExec { fault: .TooLarge } }
+}
+
+/// Adds a finished argument.
+fn Expansion.push(mut x: Expansion, arg: str) fails { BadExec } {
+    x.check_room(0, arg.len())?
+    if x.argv.len() == MAX_ARGS { fail BadExec { fault: .TooLarge } }
+    x.bytes += arg.len()
+    x.argv.push(arg.clone())
+}
+
+priv fn is_file_code(code: u8) -> bool { code == 'f' || code == 'F' || code == 'u' || code == 'U' }
+
+/// Checks the first word as it was written, before anything that expands to nothing could move
+/// a later one into its place.
+priv fn check_program(w: Word) fails { BadExec } {
+    let text: [u8] = w.text
+    if text.len() == 0 { fail BadExec { fault: .Empty } }
+    let i: u64 = 0
+    while i < text.len() {
+        if text[i] == '=' { fail BadExec { fault: .BadProgram } }
+        if text[i] == '%' {
+            i += 1
+            if i == text.len() || text[i] != '%' { fail BadExec { fault: .BadProgram } }
+        }
+        i += 1
+    }
+}
+
+/// Turns a raw `Exec` value into arguments for a launch without files: undo string escapes,
+/// split on quotes, then expand each field code once. What a code expands to is never read again.
+pub fn parse_exec(raw: str, about: ExecContext) -> Vec<str> fails { BadExec } {
+    if raw.len() > MAX_EXEC_RAW { fail BadExec { fault: .TooLarge } }
+    let words = split_exec(unescape_value(raw))?
+    if words.len() == 0 { fail BadExec { fault: .Empty } }
+    check_program(words[0])?
+    let x = Expansion {}
+    for w in words {
+        let text: [u8] = w.text
+        if text.len() == 2 && text[0] == '%' {
+            let code = text[1]
+            if is_file_code(code) || code == 'i' {
+                let single = code == 'f' || code == 'u'
+                if w.quoted && !single { fail BadExec { fault: .MisplacedCode(code) } }
+                x.count_code(code)?
+                // The desktop passes no file or URL, so those stand for no argument at all.
+                if code == 'i' && about.icon.len() > 0 { x.push("--icon")?; x.push(about.icon)? }
+                continue
+            }
+        }
+        let arg = expand_word(text, about, mut x)?
+        if arg.is_empty() && !w.quoted { continue }
+        x.push(arg.into_str_lossy())?
+    }
+    x.argv
+}
+
+/// Expands the codes that may stand inside a larger argument.
+priv fn expand_word(text: [u8], about: ExecContext, mut x: Expansion) -> std.bytes.Bytes fails { BadExec } {
+    let arg = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text[i]
+        i += 1
+        if b != '%' { x.check_room(arg.len(), 1)?; arg.push_byte(b); continue }
+        if i == text.len() { fail BadExec { fault: .UnknownCode('%') } }
+        let code = text[i]
+        i += 1
+        if code == '%' { x.check_room(arg.len(), 1)?; arg.push_byte('%'); continue }
+        let known = is_file_code(code) || code == 'c' || code == 'k' || code == 'i'
+        if !known { fail BadExec { fault: .UnknownCode(code) } }
+        if code == 'F' || code == 'U' || code == 'i' { fail BadExec { fault: .MisplacedCode(code) } }
+        x.count_code(code)?
+        if code == 'f' || code == 'u' { continue }
+        let value: view str = if code == 'c' { about.name } else { about.path }
+        x.check_room(arg.len(), value.len())?
+        arg.push_str(value)
+    }
+    arg
+}
+
+/// The parts of a POSIX locale name that localized keys match on.
+struct Locale { lang: str, country: str, modifier: str }
+
+priv fn parse_locale(name: str) -> Locale {
+    let rest = name.clone()
+    let modifier = ""
+    if (try std.text.split_once(rest, "@")) is .Ok(p) { rest = p.before.clone(); modifier = p.after.clone() }
+    if (try std.text.split_once(rest, ".")) is .Ok(p) { rest = p.before.clone() }
+    let country = ""
+    if (try std.text.split_once(rest, "_")) is .Ok(p) { rest = p.before.clone(); country = p.after.clone() }
+    Locale { lang: rest, country, modifier }
+}
+
+/// How well the key locale `tag` fits: 4 for language, country and modifier down to 1 for the
+/// language alone, 0 for no fit.
+priv fn locale_fit(want: Locale, tag: str) -> u64 {
+    let t = parse_locale(tag)
+    if t.lang.len() == 0 || t.lang != want.lang { return 0 }
+    if t.country.len() > 0 && t.country != want.country { return 0 }
+    if t.modifier.len() > 0 && t.modifier != want.modifier { return 0 }
+    1 + (if t.country.len() > 0 { 2u64 } else { 0 }) + (if t.modifier.len() > 0 { 1 } else { 0 })
+}
+
+/// A localized string as better-fitting keys replace it. Fit 1 is the unlocalized key.
+struct Localized { value: str = "", fit: u64 = 0 }
+
+fn Localized.offer(mut l: Localized, value: str, fit: u64) {
+    if fit > l.fit { l.value = unescape_value(value); l.fit = fit }
+}
+
+/// Splits a `;` list, where `\;` is a literal semicolon.
+priv fn split_list(raw: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let part = ""
+    let escaped = false
+    for ch in raw.chars() {
+        if ch == ';' && !escaped {
+            if part.len() > 0 { parts.push(unescape_value(part)) }
+            part = ""
+            continue
+        }
+        if ch == ';' && escaped { let kept = part[0..part.len() - 1].clone(); part = kept }
+        part.push_char(ch)
+        escaped = ch == '\\' && !escaped
+    }
+    if part.len() > 0 { parts.push(unescape_value(part)) }
+    parts
+}
+
+/// The specification's rule: the first current desktop named by either list decides. An
+/// `OnlyShowIn` that names no desktop shows the entry in none, unlike one that is not there.
+priv fn is_shown_in(desktops: Vec<str>, only: Option<Vec<str>>, not: Vec<str>) -> bool {
+    for d in desktops {
+        if only is .Some(names) && names.contains(d) { return true }
+        if not.contains(d) { return false }
+    }
+    only is .None
+}
+
+/// Reads the `[Desktop Entry]` group of one file. `TryExec` is left for the caller to check.
+pub fn parse_desktop(text: str, id: str, path: str, session: Session) -> Reading {
+    let locale = parse_locale(session.locale)
+    let in_entry = false
+    let kind = ""
+    let exec = ""
+    let icon = ""
+    let try_exec = ""
+    let work_dir = ""
+    let terminal = false
+    let hidden = false
+    let name = Localized {}
+    let generic = Localized {}
+    let comment = Localized {}
+    let words = Localized {}
+    let only: Option<Vec<str>> = .None
+    let not: Vec<str> = []
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.len() == 0 || line.starts_with("#") { continue }
+        if line.starts_with("[") {
+            if in_entry { break }
+            if line != "[Desktop Entry]" { return .Malformed("the first group is not [Desktop Entry]") }
+            in_entry = true
+            continue
+        }
+        if !in_entry { return .Malformed("text before [Desktop Entry]") }
+        let pair = try std.text.split_once(line, "=")
+        let .Ok(p) = pair else { continue }
+        let key = p.before.trim()
+        let value = p.after.trim()
+        let fit: u64 = 1
+        if key.ends_with("]") {
+            let parts = try std.text.split_once(key[0..key.len() - 1], "[")
+            let .Ok(k) = parts else { continue }
+            let better = locale_fit(locale, k.after)
+            if better == 0 { continue }
+            fit = 1 + better
+            key = k.before.clone()
+        }
+        match key {
+            "Name" => name.offer(value, fit)
+            "GenericName" => generic.offer(value, fit)
+            "Comment" => comment.offer(value, fit)
+            "Keywords" => words.offer(std.text.join(split_list(value), " "), fit)
+            "Type" => kind = value
+            "Exec" => exec = value
+            "Icon" => if fit == 1 { icon = unescape_value(value) }
+            "TryExec" => try_exec = unescape_value(value)
+            "Path" => work_dir = unescape_value(value)
+            "Terminal" => terminal = value == "true"
+            "Hidden" | "NoDisplay" => hidden = hidden || value == "true"
+            "OnlyShowIn" => only = .Some(split_list(value))
+            "NotShowIn" => not = split_list(value)
+            _ => {}
+        }
+    }
+    if hidden { return .Hidden }
+    if !in_entry { return .Malformed("no [Desktop Entry] group") }
+    if kind != "Application" { return if kind.len() == 0 { .Malformed("no Type") } else { .Hidden } }
+    if !is_shown_in(session.desktops, only, not) { return .Hidden }
+    if name.value.trim().len() == 0 { return .Malformed("no Name") }
+    if exec.len() == 0 { return .Malformed("no Exec") }
+    let argv = try { parse_exec(exec, ExecContext { name: name.value.clone(), icon, path: path.clone() })? } catch {
+        BadExec { fault } => { return .Malformed("Exec: ${std.text.show(fault)}") }
+    }
+    .App(DesktopApp {
+        id: id.clone()
+        path: path.clone()
+        name: name.value.trim()
+        generic_name: generic.value.trim()
+        comment: comment.value.trim()
+        keywords: words.value.trim()
+        argv
+        work_dir
+        terminal
+        try_exec
+    })
+}
+
+/// Applications found, and files that were set aside with the reason.
+pub struct DesktopScan {
+    pub apps: Vec<DesktopApp> = []
+    pub problems: Vec<str> = []
+    /// Ids already decided by a directory of higher priority, shown or not.
+    priv taken: Set<str> = Set.new()
+    /// Device and inode of the directories being walked, outermost first.
+    priv active: Vec<(i64, i64)> = []
+    priv visited: u64 = 0
+    priv bytes: u64 = 0
+    priv stopped: bool = false
+}
+
+const MAX_DEPTH: u64 = 8
+const MAX_DESKTOP_BYTES: u64 = 1048576
+/// Bounds on one whole scan, over every directory.
+const MAX_SCAN_ENTRIES: u64 = 20000
+const MAX_SCAN_BYTES: u64 = 67108864
+
+/// Reads every application directory in priority order. The first file with an id decides it,
+/// so a hidden one there also hides those below.
+pub fn scan_desktop(session: Session) -> DesktopScan needs { blood_ipc_sys.Ipc, std.sys.Fs } {
+    let scan = DesktopScan {}
+    let roots: Vec<str> = [session.data_home.clone()]
+    for d in session.data_dirs { roots.push(d.clone()) }
+    for r in roots {
+        // An empty or relative one would be looked up in the current directory.
+        if r.starts_with("/") { scan_dir(std.path.join(r, "applications"), "", 0, session, mut scan) }
+    }
+    scan
+}
+
+priv fn scan_dir(dir: str, prefix: str, depth: u64, session: Session, mut scan: DesktopScan) needs { blood_ipc_sys.Ipc, std.sys.Fs } {
+    let st = blood_ipc_sys.stat(dir) catch {
+        std.os.Errno { code } => { scan.problems.push("$dir: ${std.os.Errno { code }.message()}"); return }
+    }
+    let here = (st.dev, st.ino)
+    // A link back to a directory we are inside of would only repeat it under longer ids.
+    if !st.is_dir || scan.active.any({ d => d.0 == here.0 && d.1 == here.1 }) { return }
+    scan.active.push(here)
+    scan_entries(dir, prefix, depth, session, mut scan)
+    scan.active.truncate(scan.active.len() - 1)
+}
+
+/// Counts an entry against the scan's limits, noting once when they are reached.
+fn DesktopScan.may_go_on(mut scan: DesktopScan, dir: str) -> bool {
+    scan.visited += 1
+    if !scan.stopped && (scan.visited > MAX_SCAN_ENTRIES || scan.bytes > MAX_SCAN_BYTES) {
+        scan.stopped = true
+        scan.problems.push("$dir: too many files, so the rest were not read")
+    }
+    !scan.stopped
+}
+
+priv fn scan_entries(dir: str, prefix: str, depth: u64, session: Session, mut scan: DesktopScan) needs { blood_ipc_sys.Ipc, std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != .NotFound && kind != .NotDir { scan.problems.push("$dir: ${kind.message()}") }
+            return
+        }
+    }
+    for e in entries {
+        if !scan.may_go_on(dir) { return }
+        let path = std.path.join(dir, e.name)
+        let is_file = e.name.ends_with(".desktop")
+        if !is_file && e.kind != .Dir && e.kind != .Symlink { continue }
+        // Follows links. This only tells directories apart and leaves devices unopened: what is
+        // read below is checked again on its own descriptor.
+        let st = blood_ipc_sys.stat(path) catch { std.os.Errno { .. } => { continue } }
+        if st.is_dir {
+            if depth < MAX_DEPTH { scan_dir(path, "$prefix${e.name}-", depth + 1, session, mut scan) }
+            continue
+        }
+        let id = "$prefix${e.name}"
+        if !is_file || !st.is_file || scan.taken.contains(id) { continue }
+        let read = try blood_ipc_sys.read_file(path, MAX_DESKTOP_BYTES)
+        // Gone, or no longer a file, since it was listed: it decides nothing.
+        if read is .Err(std.os.Errno { code }) && (code == std.os.ENOENT || code == std.os.EINVAL || code == std.os.EISDIR) { continue }
+        let _ = scan.taken.insert(id.clone())
+        match move read {
+            .Ok(got) => {
+                let blood_ipc_sys.FileRead { bytes, .. } = move got
+                scan.bytes += bytes.len()
+                let text = bytes.to_str() catch { std.Malformed { .. } => { scan.problems.push("$path: not UTF-8"); continue } }
+                scan.take_file(text, id, path, session)
+            }
+            .Err(std.os.Errno { code }) => {
+                scan.problems.push("$path: ${if code == std.os.EFBIG { "too large" } else { std.os.Errno { code }.message() }}")
+            }
+        }
+    }
+}
+
+fn DesktopScan.take_file(mut scan: DesktopScan, text: str, id: str, path: str, session: Session) needs { blood_ipc_sys.Ipc } {
+    match move parse_desktop(text, id, path, session) {
+        .App(app) => if app.try_exec.len() == 0 || find_program(app.try_exec, session.path) is .Some(_) { scan.apps.push(app) }
+        .Hidden => {}
+        .Malformed(why) => scan.problems.push("$path: $why")
+    }
+}
+
+/// The launcher entry for an application. Its program name is searchable too.
+pub fn DesktopApp.to_entry(a: DesktopApp) -> Entry {
+    let program = std.path.file_name(a.argv[0]) ?? ""
+    Entry {
+        id: "desktop:${a.id}"
+        kind: .Desktop
+        title: a.name.clone()
+        subtitle: if a.comment.len() > 0 { a.comment.clone() } else { a.generic_name.clone() }
+        keywords: "${a.generic_name} ${a.keywords} $program".trim()
+        action: .Launch { argv: a.argv.clone(), cwd: a.work_dir.clone(), terminal: a.terminal }
+    }
+}

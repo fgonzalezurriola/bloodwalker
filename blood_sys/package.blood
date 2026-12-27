@@ -1,0 +1,10 @@
+Package {
+    name: "blood_sys"
+    version: "0.1.0"
+    src: "src"
+    test_caps: [.Env, .Fs, .Process]
+    ffi: Ffi {
+        symbols: ["bw_sq_*"]
+        common: Link { c_sources: ["csrc/bw_sqlite.c"], c_flags: ["-O2", "-Wall", "-Wextra"], libs: ["sqlite3"] }
+    }
+}

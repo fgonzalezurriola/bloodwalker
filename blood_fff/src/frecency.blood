@@ -1,0 +1,129 @@
+namespace blood_fff
+
+/// The accumulator is clamped here before each use adds one.
+pub const MAX_FRECENCY: f64 = 1000.0
+pub const HALF_LIFE_SECS: f64 = 604800.0
+const LN_2: f64 = 0.6931471805599453
+const HEADER: str = "# bloodwalker frecency v1"
+/// Entries that have decayed below this are dropped when saving.
+const FORGET_BELOW: f64 = 0.01
+const MAX_ID_BYTES: u64 = 512
+
+/// An id that is not a stable provider id, or holds bytes a TSV line cannot carry.
+@derive(Eq, Show)
+pub struct BadId { pub id: str }
+
+@derive(Copy, Eq)
+pub struct Usage {
+    pub score: f64
+    /// Unix seconds of the last use.
+    pub last: i64
+}
+
+/// How often and how lately each item was used. Holds ids only, never titles or paths.
+pub struct FrecencyStore {
+    priv entries: Map<str, Usage>
+}
+
+/// `score` after `dt` seconds. Clock steps backwards count as no time.
+pub fn decayed(score: f64, dt: i64) -> f64 {
+    let secs = std.num.max(dt, 0).to_f64()
+    std.f64.max(0.0, std.f64.min(score * std.f64.exp(-LN_2 * secs / HALF_LIFE_SECS), MAX_FRECENCY))
+}
+
+/// Whether `id` may be stored: a known provider prefix, then printable text.
+pub fn is_stable_id(id: str) -> bool {
+    let known = id.starts_with("desktop:") || id.starts_with("t3:") || id.starts_with("sys:")
+    if !known || id.ends_with(":") || id.len() > MAX_ID_BYTES { return false }
+    let bytes: [u8] = id
+    for b in bytes { if b < 32 || b == 127 { return false } }
+    true
+}
+
+pub fn FrecencyStore.new() -> FrecencyStore { FrecencyStore { entries: Map.new() } }
+
+pub fn FrecencyStore.len(s: FrecencyStore) -> u64 { s.entries.len() }
+
+/// Counts one use of `id` at unix time `now`.
+pub fn FrecencyStore.record(mut s: FrecencyStore, id: str, now: i64) fails { BadId } {
+    if !is_stable_id(id) { fail BadId { id: id.clone() } }
+    s.entries.insert(id.clone(), Usage { score: s.score_at(id, now) + 1.0, last: now })
+}
+
+/// The score of `id` decayed to `now`, 0 when it was never used.
+pub fn FrecencyStore.score_at(s: FrecencyStore, id: str, now: i64) -> f64 {
+    if s.entries.get_view_str(id) is .Some(u) { decayed(u.score, now.saturating_sub(u.last)) } else { 0.0 }
+}
+
+/// Reads the TSV form. Lines that do not parse are skipped, so a damaged file loses only them.
+pub fn FrecencyStore.parse(text: str) -> FrecencyStore {
+    let s = FrecencyStore.new()
+    for line in text.split("\n") {
+        if line.len() == 0 || line.starts_with("#") { continue }
+        let cells = line.split("\t")
+        if cells.len() != 3 || !is_stable_id(cells[0]) { continue }
+        let usage: Option<Usage> = try {
+            .Some(Usage { score: std.num.parse_f64(cells[1])?, last: std.num.parse_i64(cells[2])? })
+        } catch {
+            std.Malformed { .. } => .None
+            std.Overflow { .. } => .None
+        }
+        if usage is .Some(u) && u.score.is_finite() && u.score >= 0.0 {
+            s.entries.insert(cells[0].clone(), Usage { score: std.f64.min(u.score, MAX_FRECENCY + 1.0), last: u.last })
+        }
+    }
+    s
+}
+
+/// The TSV form: `id`, score and last use, leaving out what has decayed to nothing by `now`.
+pub fn FrecencyStore.format(s: FrecencyStore, now: i64) -> str {
+    let out = HEADER.clone()
+    out.push("\n")
+    s.entries.for_each { id, u =>
+        if decayed(u.score, now.saturating_sub(u.last)) >= FORGET_BELOW {
+            out.push(id)
+            out.push("\t")
+            std.text.push_f64_shortest(mut out, u.score)
+            out.push("\t")
+            out.push_i64(u.last)
+            out.push("\n")
+        }
+    }
+    out
+}
+
+/// Loads `path`; a missing file is an empty store.
+pub fn FrecencyStore.load(path: str) -> FrecencyStore needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => { return FrecencyStore.new() }
+        _ => ?
+    }
+    FrecencyStore.parse(std.text.from_utf8_lossy(bytes))
+}
+
+/// Replaces `path` in one step with mode 0600: a synced temporary beside it, then a rename.
+pub fn FrecencyStore.save(s: FrecencyStore, path: str, now: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(path) ?? "."
+    std.sys.Fs.make_dir_all(dir)?
+    let seed = std.sys.Fs.temp_seed(path)
+    let temp = "$path.${seed.0}.${seed.1}.tmp"
+    let text = s.format(now)
+    write_private(temp, text)?
+    errdefer discard(temp)
+    std.sys.Fs.rename(temp, path)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}
+
+priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    errdefer discard(path)
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// Cleans up after a failed save, whose own failure is the one to report. Answers whether the
+/// file is gone.
+priv fn discard(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.remove(path)).is_ok()
+}
