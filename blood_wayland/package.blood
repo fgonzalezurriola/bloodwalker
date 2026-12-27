@@ -1,0 +1,12 @@
+Package {
+    name: "blood_wayland"
+    version: "0.1.0"
+    src: "src"
+    deps: [
+        Dep { name: "blood_ipc_sys", source: .Path { path: "../blood_ipc_sys" }, allow_ffi: true }
+        Dep { name: "blood_sys", source: .Path { path: "../blood_sys" }, allow_ffi: true }
+    ]
+    caps: []
+    ffi: Ffi {}
+    test_caps: [.Env, .Fs]
+}

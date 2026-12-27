@@ -1,0 +1,136 @@
+namespace blood_wayland
+
+pub const MAX_SLOTS: u64 = 4
+/// Everything mapped at once, over all slots.
+pub const MAX_MAPPED_BYTES: u64 = 33554432
+
+@derive(Copy, Eq, Show)
+pub enum SlotState {
+    /// Ours to draw into.
+    Free
+    /// Handed out by `acquire` and not yet committed.
+    Rendering
+    /// The compositor may be reading it.
+    Committed
+    /// As `Committed`, but of a size or a surface that is no longer wanted. Destroyed on release.
+    Retiring
+}
+
+@derive(Copy)
+struct Slot {
+    state: SlotState
+    map: blood_sys.ShmMap
+    buffer: u32
+    w: u32
+    h: u32
+    /// The surface generation it was last committed to.
+    generation: u64
+}
+
+fn Slot.bytes(s: Slot) -> u64 { s.w.to_u64() * s.h.to_u64() * 4 }
+
+/// The window's buffers. A slot is written only between `acquire` and `committed`, never while the
+/// compositor may read it. Give the pool back with `unmap_all` and then `close`.
+pub linear struct BufferPool { priv slots: Vec<Slot> }
+
+pub fn BufferPool.new() -> BufferPool { BufferPool { slots: [] } }
+
+/// Every slot must be gone by now: `unmap_all` sees to it.
+pub fn BufferPool.close(move p: BufferPool) needs { blood_sys.WlOs } {
+    p.unmap_all()
+    let BufferPool { .. } = move p
+}
+
+pub fn BufferPool.live(p: BufferPool) -> u64 { p.slots.len() }
+
+pub fn BufferPool.mapped_bytes(p: BufferPool) -> u64 {
+    let sum: u64 = 0
+    for s in p.slots { sum += s.bytes() }
+    sum
+}
+
+pub fn BufferPool.count(p: BufferPool, state: SlotState) -> u64 {
+    let n: u64 = 0
+    for s in p.slots { if s.state == state { n += 1 } }
+    n
+}
+
+fn BufferPool.find(p: BufferPool, buffer: u32) -> Option<u64> { p.slots.find_index({ s => s.buffer == buffer }) }
+
+/// A buffer of `w * h` pixels to draw into, or `.None` while every slot is busy or another would
+/// pass the limits. Then the frame waits for a release.
+pub fn BufferPool.acquire(mut p: BufferPool, mut c: Conn, shm: u32, w: u32, h: u32) -> Option<u32> needs { blood_sys.WlOs } fails { WireError } {
+    let need = w.to_u64().saturating_mul(h.to_u64()).saturating_mul(4)
+    if need == 0 || need > MAX_MAPPED_BYTES { return .None }
+    p.drop_where(mut c, { s => s.state == .Free && (s.w != w || s.h != h) })?
+    for i in 0..p.slots.len() {
+        if p.slots[i].state == .Free { p.slots[i].state = .Rendering; return .Some(p.slots[i].buffer) }
+    }
+    if p.slots.len() >= MAX_SLOTS || p.mapped_bytes() + need > MAX_MAPPED_BYTES { return .None }
+    let map = blood_sys.ShmMap.create(w, h) catch { std.os.Errno { code } => { c.shut_down(); fail .Os { code } } }
+    let fd = map.dup_fd() catch { std.os.Errno { code } => { map.destroy(); c.shut_down(); fail .Os { code } } }
+    let buffer = c.create_buffer(shm, fd, w, h) catch { e => { map.destroy(); fail e } }
+    p.slots.push(Slot { state: .Rendering, map, buffer, w, h, generation: 0 })
+    .Some(buffer)
+}
+
+/// Fills an acquired buffer. Any other is left alone, and so is one of another size.
+pub fn BufferPool.write(mut p: BufferPool, buffer: u32, pixels: [u32]) -> bool needs { blood_sys.WlOs } {
+    let .Some(i) = p.find(buffer) else { return false }
+    let s = p.slots[i]
+    if s.state != .Rendering || pixels.len() * 4 != s.bytes() { return false }
+    try { s.map.copy_from(pixels)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// Notes that an acquired buffer now belongs to the compositor.
+pub fn BufferPool.committed(mut p: BufferPool, buffer: u32, generation: u64) {
+    let .Some(i) = p.find(buffer) else { return }
+    if p.slots[i].state != .Rendering { return }
+    p.slots[i].state = .Committed
+    p.slots[i].generation = generation
+}
+
+/// Answers `wl_buffer.release`.
+pub fn BufferPool.released(mut p: BufferPool, mut c: Conn, buffer: u32) needs { blood_sys.WlOs } fails { WireError } {
+    let .Some(i) = p.find(buffer) else { return }
+    if p.slots[i].state == .Committed { p.slots[i].state = .Free }
+    p.drop_where(mut c, { s => s.buffer == buffer && s.state == .Retiring })?
+}
+
+/// Keeps only buffers of `w * h`. Those the compositor holds go once it releases them.
+pub fn BufferPool.retire_other_sizes(mut p: BufferPool, mut c: Conn, w: u32, h: u32) needs { blood_sys.WlOs } fails { WireError } {
+    p.retire_where(mut c, { s => s.w != w || s.h != h })?
+}
+
+pub fn BufferPool.retire_all(mut p: BufferPool, mut c: Conn) needs { blood_sys.WlOs } fails { WireError } {
+    p.retire_where(mut c, { _ => true })?
+}
+
+fn BufferPool.retire_where(mut p: BufferPool, mut c: Conn, unwanted: Slot -> bool) needs { blood_sys.WlOs } fails { WireError } {
+    for i in 0..p.slots.len() {
+        if p.slots[i].state == .Committed && unwanted(p.slots[i]) { p.slots[i].state = .Retiring }
+    }
+    p.drop_where(mut c, { s => s.state == .Free && unwanted(s) })?
+}
+
+/// Destroys buffers still held for surfaces up to `generation`. Only once the compositor has seen
+/// those surfaces destroyed: it reads nothing for them any more, and may never say so.
+pub fn BufferPool.forget_surfaces(mut p: BufferPool, mut c: Conn, generation: u64) needs { blood_sys.WlOs } fails { WireError } {
+    p.drop_where(mut c, { s => s.state == .Retiring && s.generation <= generation })?
+}
+
+fn BufferPool.drop_where(mut p: BufferPool, mut c: Conn, gone: Slot -> bool) needs { blood_sys.WlOs } fails { WireError } {
+    let i: u64 = 0
+    while i < p.slots.len() {
+        let s = p.slots[i]
+        if !gone(s) { i += 1; continue }
+        let _ = p.slots.try_remove(i)
+        s.map.destroy()
+        c.destroy_buffer(s.buffer)?
+    }
+}
+
+/// Unmaps everything without telling the compositor, once there is none to tell.
+pub fn BufferPool.unmap_all(mut p: BufferPool) needs { blood_sys.WlOs } {
+    while p.slots.try_pop() is .Some(s) { s.map.destroy() }
+}

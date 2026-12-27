@@ -1,0 +1,39 @@
+namespace bloodwalker
+
+priv fn sample_app(name: str, comment: str, words: str) -> Entry {
+    Entry {
+        id: "desktop:${std.text.ascii_lower_str(name)}.desktop", kind: .Desktop, title: name.clone(), subtitle: comment.clone()
+        keywords: words.clone(), action: .Launch { argv: ["/bin/true"], cwd: "", terminal: false }
+    }
+}
+
+priv fn sample_thread(n: u64, title: str, project: str, recency: u32) -> Entry {
+    Entry { id: "t3:sample-$n", kind: .T3Thread, title: title.clone(), subtitle: project.clone(), recency, action: .OpenThread { url: "t3code://threads/sample/$n" } }
+}
+
+priv fn sample_window(id: u64, title: str, app_id: str) -> Entry {
+    Entry { id: "niri:$id", kind: .NiriWindow, title: title.clone(), subtitle: app_id.clone(), action: .FocusWindow { id } }
+}
+
+/// Made-up entries of every kind, the same on every machine. They name no pictures, so what is
+/// drawn does not depend on what is installed, except for the fonts.
+pub fn sample_entries() -> Vec<Entry> {
+    [
+        sample_thread(1, "Implementar Hito 2 de bloodwalker", "bloodwalker", 6)
+        sample_thread(2, "Genealogía de la familia: árbol y fuentes", "genealogia", 5)
+        sample_thread(3, "Blood compiler: ownership and linear types", "motor-blood", 5)
+        sample_thread(4, "Revisar compras de Praga ñandú", "chequia-precios", 4)
+        sample_thread(5, "Příliš žluťoučký kůň úpěl ďábelské ódy", "aprender-checo", 3)
+        sample_thread(6, "Fix the flaky checkout test that only fails on Tuesdays when the cache is cold", "web-game", 2)
+        sample_window(11, "ARCHITECTURE.md — bloodwalker — Visual Studio Code", "code")
+        sample_window(12, "Árbol genealógico – Mozilla Firefox", "org.mozilla.firefox")
+        sample_app("Firefox", "Browse the World Wide Web", "browser internet")
+        sample_app("Files", "Access and organize files", "folder manager")
+        sample_app("Ghostty", "A terminal emulator", "shell console")
+        sample_app("Blood Pressure Log", "Track measurements over time", "health")
+        sample_app("GIMP", "Create images and edit photographs", "graphics")
+        sample_app("LibreOffice Calc", "Perform calculations and analyze data", "spreadsheet")
+        sample_app("Settings", "", "preferences system")
+        sample_app("Zathura", "A minimalistic document viewer", "pdf")
+    ]
+}

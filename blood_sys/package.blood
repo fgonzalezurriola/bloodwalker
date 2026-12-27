@@ -4,7 +4,11 @@ Package {
     src: "src"
     test_caps: [.Env, .Fs, .Process]
     ffi: Ffi {
-        symbols: ["bw_sq_*"]
-        common: Link { c_sources: ["csrc/bw_sqlite.c"], c_flags: ["-O2", "-Wall", "-Wextra"], libs: ["sqlite3"] }
+        symbols: ["bw_sq_*", "bw_wl_*", "bw_shm_*", "bw_timer_*", "bw_xkb_*", "bw_font_*"]
+        common: Link {
+            c_sources: ["csrc/bw_sqlite.c", "csrc/bw_wl_os.c", "csrc/bw_xkb.c", "csrc/bw_font.c"]
+            c_flags: ["-O2", "-Wall", "-Wextra", "-I/usr/include/freetype2"]
+            libs: ["sqlite3", "xkbcommon", "freetype", "fontconfig"]
+        }
     }
 }

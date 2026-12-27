@@ -1,0 +1,84 @@
+namespace blood_sys
+
+/// The C half, in `csrc/bw_xkb.c`. Provide it at the root; everything else goes through `Keyboard`.
+pub shareable extern service Xkb {
+    priv fn create(mut out: u64) -> i32 = "bw_xkb_new"
+    priv fn load_keymap(kb: u64, fd: i32, size: u32, format: u32) -> i32 = "bw_xkb_load_keymap"
+    priv fn update_modifiers(kb: u64, depressed: u32, latched: u32, locked: u32, group: u32) = "bw_xkb_update_modifiers"
+    priv fn key(kb: u64, code: u32, pressed: i32, mut text: [u8], @ptr mut out: [u32]) -> i32 = "bw_xkb_key"
+    priv fn reset_compose(kb: u64) = "bw_xkb_reset_compose"
+    priv fn destroy(kb: u64) = "bw_xkb_destroy"
+}
+
+/// A key was read before there was a layout: `ENODATA`.
+pub const NO_KEYMAP: i32 = 61
+
+/// The modifiers held or locked with a key.
+@derive(Copy, Eq, Show)
+pub struct Modifiers { priv bits: u32 = 0 }
+
+pub const MOD_CTRL: u32 = 1
+pub const MOD_ALT: u32 = 2
+pub const MOD_SHIFT: u32 = 4
+pub const MOD_SUPER: u32 = 8
+
+pub fn Modifiers.from_bits(bits: u32) -> Modifiers { Modifiers { bits: bits & 15 } }
+pub fn Modifiers.ctrl(m: Modifiers) -> bool { m.bits & MOD_CTRL != 0 }
+pub fn Modifiers.alt(m: Modifiers) -> bool { m.bits & MOD_ALT != 0 }
+pub fn Modifiers.shift(m: Modifiers) -> bool { m.bits & MOD_SHIFT != 0 }
+pub fn Modifiers.super(m: Modifiers) -> bool { m.bits & MOD_SUPER != 0 }
+
+/// What a key means under the current layout and modifiers.
+pub struct KeyMeaning {
+    /// The X11 keysym, or 0 while a dead-key sequence goes on.
+    pub sym: u32
+    pub mods: Modifiers
+    /// Whether holding the key should repeat it.
+    pub repeats: bool
+    /// What pressing it types, which may be a control character. Empty for a release.
+    pub text: str
+}
+
+/// A keyboard layout, its modifiers and any dead-key sequence under way. Give it back with `close`.
+pub linear struct Keyboard { priv handle: u64 }
+
+/// Reads the compose table of the user's locale. There are no keys until `load_keymap`.
+pub fn Keyboard.create() -> Keyboard needs { Xkb } fails { std.os.Errno } {
+    let handle: u64 = 0
+    check_os(Xkb.create(mut handle))?
+    Keyboard { handle }
+}
+
+pub fn Keyboard.close(move k: Keyboard) needs { Xkb } {
+    let Keyboard { handle } = move k
+    Xkb.destroy(handle)
+}
+
+/// Replaces the layout with the one in `fd`, which is closed whether or not this fails. A failure
+/// keeps the old layout: `ENOTSUP` for a format other than XKB v1, `EINVAL` for a size of 0 or past
+/// 4 MiB, a file shorter than `size`, or a keymap that does not compile.
+pub fn Keyboard.load_keymap(mut k: Keyboard, fd: i32, size: u32, format: u32) needs { Xkb } fails { std.os.Errno } {
+    check_os(Xkb.load_keymap(k.handle, fd, size, format))?
+}
+
+/// Takes over the state the compositor reports in `wl_keyboard.modifiers`.
+pub fn Keyboard.update_modifiers(mut k: Keyboard, depressed: u32, latched: u32, locked: u32, group: u32) needs { Xkb } {
+    Xkb.update_modifiers(k.handle, depressed, latched, locked, group)
+}
+
+/// Reads the key `code`, numbered as Wayland does. A press also moves the dead-key sequence on.
+/// Fails `NO_KEYMAP` before there is a layout.
+pub fn Keyboard.key(mut k: Keyboard, code: u32, pressed: bool) -> KeyMeaning needs { Xkb } fails { std.os.Errno } {
+    let bytes: [u8; 64] = [0; 64]
+    let out: [u32; 4] = [0; 4]
+    check_os(Xkb.key(k.handle, code, if pressed { 1 } else { 0 }, mut bytes, mut out))?
+    KeyMeaning {
+        sym: out[0]
+        mods: Modifiers.from_bits(out[1])
+        repeats: out[2] != 0
+        text: std.text.from_utf8_lossy(bytes[0..out[3].to_u64()])
+    }
+}
+
+/// Abandons a dead-key sequence.
+pub fn Keyboard.reset_compose(mut k: Keyboard) needs { Xkb } { Xkb.reset_compose(k.handle) }

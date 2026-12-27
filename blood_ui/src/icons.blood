@@ -1,0 +1,185 @@
+namespace blood_ui
+
+/// The colours everything is drawn in: those of the Noctalia theme.
+pub const SURFACE: u32 = 0x181818
+pub const SURFACE_VARIANT: u32 = 0x282828
+pub const ON_SURFACE: u32 = 0xE4E4EF
+pub const ON_SURFACE_VARIANT: u32 = 0x95A99F
+pub const PRIMARY: u32 = 0xFFDD33
+pub const SECONDARY: u32 = 0x96A6C8
+pub const ERROR: u32 = 0xF43841
+pub const OUTLINE: u32 = 0x646464
+
+/// What stands beside a row.
+pub enum Icon {
+    /// The picture an application names, or a drawn one when it has none we can read.
+    App { name: str }
+    /// As `App`, for one of its windows.
+    Window { name: str }
+    Thread
+    Calculator
+    Clipboard
+    System
+}
+
+/// A square on the canvas, measured in shares of its side.
+@derive(Copy)
+struct Plot { x: f32, y: f32, side: f32 }
+
+fn Plot.at_x(p: Plot, share: f32) -> f32 { p.x + share * p.side }
+fn Plot.at_y(p: Plot, share: f32) -> f32 { p.y + share * p.side }
+
+fn Plot.box(p: Plot, x: f32, y: f32, w: f32, h: f32, r: f32) -> Rounded {
+    Rounded { x: p.at_x(x), y: p.at_y(y), w: w * p.side, h: h * p.side, r: r * p.side }
+}
+
+fn Plot.line(p: Plot, mut c: Canvas, x0: f32, y0: f32, x1: f32, y1: f32, thick: f32, color: Color) {
+    c.line(p.at_x(x0), p.at_y(y0), p.at_x(x1), p.at_y(y1), thick * p.side, color)
+}
+
+priv fn plot(r: Rect) -> Plot { Plot { x: r.x0.to_f32(), y: r.y0.to_f32(), side: std.num.min(r.w(), r.h()).to_f32() } }
+
+/// A magnifying glass filling `r`.
+pub fn draw_search_icon(mut c: Canvas, r: Rect, color: Color) {
+    let p = plot(r)
+    c.stroke_circle(p.at_x(0.42), p.at_y(0.42), 0.29 * p.side, 0.1 * p.side, color)
+    p.line(mut c, 0.64, 0.64, 0.87, 0.87, 0.11, color)
+}
+
+/// The tile behind every drawn icon, so that they sit together with pictures.
+priv fn draw_tile(mut c: Canvas, r: Rect, tint: Color) -> Plot {
+    let p = plot(r)
+    c.fill_rounded(p.box(0.0, 0.0, 1.0, 1.0, 0.24), rgb(SURFACE_VARIANT))
+    c.fill_rounded(p.box(0.0, 0.0, 1.0, 1.0, 0.24), tint.with_alpha(26))
+    p
+}
+
+/// The built-in drawing for `icon`.
+pub fn draw_vector_icon(mut c: Canvas, r: Rect, icon: Icon) {
+    let blue = rgb(SECONDARY)
+    match icon {
+        .App { .. } => {
+            let p = draw_tile(mut c, r, blue)
+            for y in [0.25f32, 0.54] { for x in [0.25f32, 0.54] { c.fill_rounded(p.box(x, y, 0.21, 0.21, 0.06), blue) } }
+        }
+        .Window { .. } => {
+            let p = draw_tile(mut c, r, blue)
+            c.stroke_rounded(p.box(0.2, 0.25, 0.6, 0.5, 0.09), 0.065 * p.side, blue)
+            p.line(mut c, 0.24, 0.4, 0.76, 0.4, 0.06, blue)
+        }
+        .Thread => {
+            // T3, on the accent: a bar and a stem, then two bowls.
+            let p = plot(r)
+            let ink = rgb(SURFACE)
+            c.fill_rounded(p.box(0.0, 0.0, 1.0, 1.0, 0.24), rgb(PRIMARY))
+            p.line(mut c, 0.2, 0.31, 0.46, 0.31, 0.1, ink)
+            p.line(mut c, 0.33, 0.31, 0.33, 0.7, 0.1, ink)
+            p.line(mut c, 0.57, 0.31, 0.79, 0.31, 0.1, ink)
+            p.line(mut c, 0.79, 0.31, 0.67, 0.46, 0.1, ink)
+            let old = c.clip_to(pixel_box(p.at_x(0.67), p.at_y(0.3), p.at_x(1.0), p.at_y(1.0)))
+            c.stroke_circle(p.at_x(0.67), p.at_y(0.58), 0.12 * p.side, 0.1 * p.side, ink)
+            c.restore_clip(old)
+            p.line(mut c, 0.57, 0.68, 0.67, 0.7, 0.1, ink)
+        }
+        .Calculator => {
+            let p = draw_tile(mut c, r, blue)
+            c.stroke_rounded(p.box(0.26, 0.18, 0.48, 0.64, 0.09), 0.06 * p.side, blue)
+            p.line(mut c, 0.38, 0.34, 0.62, 0.34, 0.07, blue)
+            for y in [0.51f32, 0.67] { for x in [0.38f32, 0.5, 0.62] { c.fill_circle(p.at_x(x), p.at_y(y), 0.037 * p.side, blue) } }
+        }
+        .Clipboard => {
+            let p = draw_tile(mut c, r, blue)
+            c.stroke_rounded(p.box(0.25, 0.23, 0.5, 0.59, 0.08), 0.06 * p.side, blue)
+            c.fill_rounded(p.box(0.38, 0.16, 0.24, 0.14, 0.05), blue)
+            for y in [0.46f32, 0.6] { p.line(mut c, 0.38, y, 0.62, y, 0.055, blue) }
+        }
+        .System => {
+            let red = rgb(ERROR)
+            let p = draw_tile(mut c, r, red)
+            let old = c.clip
+            // The ring is open at the top, where the line comes in.
+            for part in [
+                pixel_box(p.at_x(0.0), p.at_y(0.0), p.at_x(0.38), p.at_y(1.0)), pixel_box(p.at_x(0.62), p.at_y(0.0), p.at_x(1.0), p.at_y(1.0))
+                Rect { x0: std.f32.ceil(p.at_x(0.38)).to_i32_sat(), x1: std.f32.floor(p.at_x(0.62)).to_i32_sat(), y0: std.f32.ceil(p.at_y(0.5)).to_i32_sat(), y1: r.y1 }
+            ] {
+                c.clip = old.intersect(part)
+                c.stroke_circle(p.at_x(0.5), p.at_y(0.53), 0.24 * p.side, 0.075 * p.side, red)
+            }
+            c.clip = old
+            p.line(mut c, 0.5, 0.2, 0.5, 0.48, 0.075, red)
+        }
+    }
+}
+
+const MAX_ICONS: u64 = 256
+/// The largest icon file read. Many are far smaller; what is larger is mostly metadata.
+const MAX_ICON_FILE: u64 = 2097152
+/// The sizes hicolor themes keep pictures in, up to the largest one read.
+const THEME_SIZES: [u32; 11] = [16, 22, 24, 32, 48, 64, 72, 96, 128, 192, 256]
+
+/// Pictures of applications by name and size. It keeps up to 256, and also remembers which names
+/// lead nowhere.
+pub struct IconCache {
+    /// Directories that hold icon themes, best first, such as `/usr/share/icons`.
+    priv themes: Vec<str>
+    /// Directories that hold pictures themselves, such as `/usr/share/pixmaps`.
+    priv loose: Vec<str>
+    priv known: Map<str, Option<Image>>
+}
+
+/// Looks under the `icons` and `pixmaps` of each data directory, best first.
+pub fn IconCache.new(data_dirs: Vec<str>) -> IconCache {
+    let absolute = [d.clone() for d in data_dirs if d.starts_with("/")]
+    IconCache {
+        themes: [std.path.join(d, "icons") for d in absolute]
+        loose: [std.path.join(d, "pixmaps") for d in absolute]
+        known: Map.new()
+    }
+}
+
+pub fn IconCache.len(c: IconCache) -> u64 { c.known.len() }
+
+/// The picture `name` stands for, fitted into `side` pixels: a path to a PNG, or a name to look
+/// up. `.None` when there is none that can be read.
+pub fn IconCache.get(mut c: IconCache, name: str, side: u32) -> Option<view Image> needs { std.sys.Fs } requires side > 0 {
+    let key = "$side $name"
+    if !c.known.contains(key) {
+        if c.known.len() >= MAX_ICONS { c.known.clear() }
+        let found = c.load(name, side)
+        c.known.insert(key.clone(), found)
+    }
+    let .Some(slot) = c.known.get_view(key) else { return .None }
+    if slot is .Some(image) { .Some(image) } else { .None }
+}
+
+fn IconCache.load(c: IconCache, name: str, side: u32) -> Option<Image> needs { std.sys.Fs } {
+    if name.len() == 0 || name.len() > 4096 { return .None }
+    if name.starts_with("/") { return read_icon(name, side) }
+    // A name is one file, never a way to another directory.
+    if name.contains("/") || name.starts_with(".") { return .None }
+    let file = if name.ends_with(".png") { name.clone() } else { "$name.png" }
+    // From the first size that is large enough upwards, then the smaller ones, largest first.
+    let sizes = [s for s in THEME_SIZES if s >= side]
+    for i in 0..THEME_SIZES.len() { let s = THEME_SIZES[THEME_SIZES.len() - 1 - i]; if s < side { sizes.push(s) } }
+    for theme in c.themes {
+        for s in sizes {
+            let found = read_icon("$theme/hicolor/${s}x$s/apps/$file", side)
+            if found is .Some(_) { return found }
+        }
+        let found = read_icon("$theme/$file", side)
+        if found is .Some(_) { return found }
+    }
+    for dir in c.loose {
+        let found = read_icon("$dir/$file", side)
+        if found is .Some(_) { return found }
+    }
+    .None
+}
+
+priv fn read_icon(path: str, side: u32) -> Option<Image> needs { std.sys.Fs } {
+    if !path.ends_with(".png") { return .None }
+    let file = std.sys.Fs.read_regular_bounded(path, MAX_ICON_FILE) catch { std.sys.IoError { .. } => { return .None } }
+    let image = decode_png(file) catch { PngError.NotPng | PngError.Malformed | PngError.Unsupported | PngError.TooLarge => { return .None } }
+    let long = std.num.max(image.w, image.h)
+    .Some(image.scaled(std.num.max(image.w * side / long, 1), std.num.max(image.h * side / long, 1)))
+}

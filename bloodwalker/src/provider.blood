@@ -28,6 +28,8 @@ pub struct Entry {
     pub subtitle: str = ""
     pub keywords: str = ""
     pub recency: u32 = 0
+    /// The name or the path of a picture, where the provider knows one.
+    pub icon: str = ""
     pub action: Action
 }
 
@@ -52,6 +54,19 @@ pub fn Snapshot.build(move entries: Vec<Entry>, usage: blood_fff.FrecencyStore, 
         } for e in entries
     ]
     Snapshot { entries, corpus: blood_fff.Corpus.build(move items) }
+}
+
+/// Gives each window the picture of the application it belongs to. Its `app_id` is by convention
+/// the application's desktop-file id, and otherwise often the picture's name.
+pub fn link_window_icons(mut entries: Vec<Entry>) {
+    let icons: Map<str, str> = Map.new()
+    for e in entries {
+        if e.kind == .Desktop && e.icon.len() > 0 { icons.insert(std.text.ascii_lower_str(e.id), e.icon.clone()) }
+    }
+    for e in mut entries {
+        if e.kind != .NiriWindow { continue }
+        e.icon = icons.lookup(std.text.ascii_lower_str("desktop:${e.subtitle}.desktop")) ?? e.subtitle.clone()
+    }
 }
 
 pub fn Snapshot.find(s: Snapshot, id: str) -> Option<view Entry> {
@@ -104,6 +119,8 @@ pub struct Session {
     pub terminal: str = ""
     pub runtime_dir: str = ""
     pub niri_socket: str = ""
+    /// The compositor's socket, or nothing outside a session.
+    pub wayland_socket: str = ""
 }
 
 priv fn env(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
@@ -121,6 +138,12 @@ priv fn env_path(name: str) -> str needs { std.sys.Env } {
 
 /// `rel` under `home`, or nothing without a home.
 priv fn under_home(home: str, rel: str) -> str { if home.starts_with("/") { std.path.join(home, rel) } else { "" } }
+
+/// The socket `$WAYLAND_DISPLAY` names: a path, or a file in the runtime directory.
+priv fn wayland_socket(display: str, runtime_dir: str) -> str {
+    if display.starts_with("/") { return display.clone() }
+    if display.len() == 0 || !runtime_dir.starts_with("/") { "" } else { std.path.join(runtime_dir, display) }
+}
 
 /// Reads the environment. The user database stands in for a `$HOME` that is unset or relative.
 pub fn Session.from_env() -> Session needs { blood_ipc_sys.Ipc, std.sys.Env } {
@@ -144,6 +167,7 @@ pub fn Session.with_home(home: str) -> Session needs { std.sys.Env } {
         while dir.len() > 1 && dir.ends_with("/") { let kept = dir[0..dir.len() - 1].clone(); dir = kept }
         if dir.starts_with("/") && dir != data_home && !dirs.contains(dir) { dirs.push(dir.clone()) }
     }
+    let runtime_dir = env_path("XDG_RUNTIME_DIR")
     Session {
         home: if home.starts_with("/") { home.clone() } else { "" }
         data_home
@@ -152,7 +176,8 @@ pub fn Session.with_home(home: str) -> Session needs { std.sys.Env } {
         desktops: [d.clone() for d in env("XDG_CURRENT_DESKTOP").split(":") if d.len() > 0]
         locale: env_or("LC_ALL", env_or("LC_MESSAGES", env("LANG")))
         terminal: env("TERMINAL")
-        runtime_dir: env_path("XDG_RUNTIME_DIR")
+        wayland_socket: wayland_socket(env("WAYLAND_DISPLAY"), runtime_dir)
+        runtime_dir
         niri_socket: env_path("NIRI_SOCKET")
     }
 }

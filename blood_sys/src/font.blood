@@ -1,0 +1,75 @@
+namespace blood_sys
+
+/// The C half, in `csrc/bw_font.c`. Provide it at the root; everything else goes through `FontSet`.
+pub shareable extern service Font {
+    priv fn create(mut out: u64) -> i32 = "bw_font_new"
+    priv fn rasterize(fonts: u64, style: i32, ch: u32, size: i32, @ptr mut metrics: [i32], mut alpha: [u8]) -> i32 = "bw_font_rasterize"
+    priv fn line(fonts: u64, style: i32, size: i32, @ptr mut out: [i32]) -> i32 = "bw_font_line"
+    priv fn destroy(fonts: u64) = "bw_font_destroy"
+}
+
+const NO_GLYPH: i32 = 30001
+/// Fontconfig knows no usable font.
+pub const NO_FONT: i32 = 30002
+/// A glyph came out in a form other than plain grey.
+pub const BAD_BITMAP: i32 = 30003
+
+/// A failed font call: an errno, or one of the codes above 30000 here.
+@derive(Copy, Eq, Show)
+pub struct FontError { pub code: i32 }
+
+pub fn FontError.message(e: FontError) -> str {
+    match e.code {
+        30002 => "no usable font is installed"
+        30003 => "a font gave a glyph that cannot be drawn"
+        _ => "fonts: ${std.os.Errno { code: e.code }.message()}"
+    }
+}
+
+priv fn check_font(code: i32) fails { FontError } {
+    if code != 0 { fail FontError { code } }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FontStyle { Regular, Bold, Mono }
+
+priv fn FontStyle.index(s: FontStyle) -> i32 { match s { .Regular => 0, .Bold => 1, .Mono => 2 } }
+
+/// The user's sans-serif, bold and monospace fonts. Give it back with `close`.
+pub linear struct FontSet { priv handle: u64 }
+
+pub fn FontSet.open() -> FontSet needs { Font } fails { FontError } {
+    let handle: u64 = 0
+    check_font(Font.create(mut handle))?
+    FontSet { handle }
+}
+
+pub fn FontSet.close(move f: FontSet) needs { Font } {
+    let FontSet { handle } = move f
+    Font.destroy(handle)
+}
+
+/// Where a glyph's `w * h` coverage bytes go, in pixels from the pen: right by `left`, and up by
+/// `top` from the baseline to the first row. `advance` moves the pen, in 1/64 pixel.
+@derive(Copy, Eq, Show)
+pub struct GlyphMetrics { pub w: u32 = 0, pub h: u32 = 0, pub left: i32 = 0, pub top: i32 = 0, pub advance: i32 = 0 }
+
+/// Draws `ch` at `size` 1/64 pixels per em over the start of `alpha`. `.None` when no font has it.
+/// Fails `ERANGE` when the glyph needs more bytes than `alpha` has.
+pub fn FontSet.rasterize(mut f: FontSet, style: FontStyle, ch: u32, size: i32, mut alpha: [u8]) -> Option<GlyphMetrics> needs { Font } fails { FontError } {
+    let m: [i32; 5] = [0; 5]
+    let code = Font.rasterize(f.handle, style.index(), ch, size, mut m, mut alpha)
+    if code == NO_GLYPH { return .None }
+    check_font(code)?
+    .Some(GlyphMetrics { w: m[0].to_u32(), h: m[1].to_u32(), left: m[2], top: m[3], advance: m[4] })
+}
+
+/// A line's extent around its baseline, in 1/64 pixel. `descent` is negative.
+@derive(Copy, Eq, Show)
+pub struct LineMetrics { pub ascent: i32, pub descent: i32, pub cap_height: i32 }
+
+pub fn FontSet.line(mut f: FontSet, style: FontStyle, size: i32) -> LineMetrics needs { Font } fails { FontError } {
+    let m: [i32; 3] = [0; 3]
+    check_font(Font.line(f.handle, style.index(), size, mut m))?
+    LineMetrics { ascent: m[0], descent: m[1], cap_height: m[2] }
+}

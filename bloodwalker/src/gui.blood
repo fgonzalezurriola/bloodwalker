@@ -1,0 +1,127 @@
+namespace bloodwalker
+
+/// The window could not be shown, or was lost.
+pub struct DisplayError { pub why: str }
+
+pub fn DisplayError.message(e: DisplayError) -> str { e.why.clone() }
+
+priv fn from_wire(e: blood_wayland.WireError) -> DisplayError { DisplayError { why: e.message() } }
+
+/// The directories that may hold pictures of applications, best first.
+priv fn picture_dirs(session: Session) -> Vec<str> {
+    let dirs: Vec<str> = [session.data_home.clone()]
+    for d in session.data_dirs { dirs.push(d.clone()) }
+    dirs
+}
+
+priv fn open_renderer(session: Session) -> blood_ui.Renderer needs { blood_sys.Font } fails { DisplayError } {
+    blood_ui.Renderer.open(picture_dirs(session)) catch { e => fail DisplayError { why: e.message() } }
+}
+
+/// One still picture of the launcher.
+pub struct Still {
+    pub png: std.bytes.Bytes
+    pub w: u32
+    pub h: u32
+    /// Of the pixels, so that two renders can be compared without their files.
+    pub hash: u64
+    /// Drawing with nothing kept from before, and then again.
+    pub cold_ns: u64
+    pub warm_ns: u64
+}
+
+@derive(Copy)
+pub struct StillOptions {
+    pub w: u32 = blood_wayland.DEFAULT_W
+    pub h: u32 = blood_wayland.DEFAULT_H
+    pub scale_120: u32 = 120
+    pub select: u64 = 0
+}
+
+/// Draws the launcher as the window would show it, without a compositor.
+pub fn render_still(move snapshot: Snapshot, query: str, o: StillOptions, session: Session) -> Still needs { blood_sys.Font, std.sys.Fs } fails { DisplayError } {
+    let r = open_renderer(session)?
+    defer blood_ui.Renderer.close(move r)
+    let l = Launcher.new(move snapshot, query)
+    l.set_visible(blood_ui.Layout.compute(o.w, o.h, o.scale_120).visible)
+    l.step(o.select.to_i64())
+    let view = l.view()
+    let began = std.perf.now_ns()
+    r.draw(view, o.w, o.h, o.scale_120)
+    let cold = std.perf.now_ns()
+    r.draw(view, o.w, o.h, o.scale_120)
+    let warm = std.perf.now_ns()
+    Still { png: blood_ui.encode_png(r.canvas), w: r.canvas.w, h: r.canvas.h, hash: r.canvas.hash(), cold_ns: cold - began, warm_ns: warm - cold }
+}
+
+const READY_MS: u64 = 2000
+const HIDDEN_MS: u64 = 500
+
+/// What the user chose, once the window has gone.
+pub struct Chosen { pub id: str, pub title: str, pub action: Prepared }
+
+/// What reading the providers came to.
+pub struct Gathered { pub snapshot: Snapshot, pub notes: Vec<str> }
+
+/// Shows the launcher and lets the user choose. `.None` when they did not. The window is up before
+/// `gather` runs, and is gone from the screen before this returns.
+pub fn choose(query: str, t3_bin: str, session: Session, gather: () -> Snapshot from { gather }) -> Option<Chosen>
+    needs { blood_ipc_sys.Ipc, blood_sys.Font, blood_sys.WlOs, blood_sys.Xkb, std.sys.Fs } fails { DisplayError } {
+    if session.wayland_socket.len() == 0 { fail DisplayError { why: "no wayland session (WAYLAND_DISPLAY is not set)" } }
+    let deadline = blood_ipc_sys.Deadline.after_ms(READY_MS)
+    let w = blood_wayland.LayerWindow.connect(session.wayland_socket, blood_wayland.WindowOptions {}, deadline) catch { e => fail from_wire(e) }
+    defer blood_wayland.LayerWindow.close(move w)
+    try { w.wait_ready(deadline)?; w.show()? } catch { e => fail from_wire(e) }
+    let r = open_renderer(session)?
+    defer blood_ui.Renderer.close(move r)
+    let l = Launcher.new(gather(), query)
+    run_window(mut w, mut r, mut l, t3_bin, session) catch { e => fail from_wire(e) }
+}
+
+priv fn run_window(mut w: blood_wayland.LayerWindow, mut r: blood_ui.Renderer, mut l: Launcher, t3_bin: str, session: Session) -> Option<Chosen>
+    needs { blood_ipc_sys.Ipc, blood_sys.Font, blood_sys.WlOs, blood_sys.Xkb, std.sys.Fs } fails { blood_wayland.WireError } {
+    let events: Vec<blood_wayland.WindowEvent> = []
+    let layout = blood_ui.Layout.compute(blood_wayland.DEFAULT_W, blood_wayland.DEFAULT_H, 120)
+    loop {
+        if w.is_frame_due() {
+            let size = w.frame_size()
+            l.set_visible(blood_ui.Layout.compute(size.logical_w, size.logical_h, size.scale_120).visible)
+            layout = r.draw(l.view(), size.logical_w, size.logical_h, size.scale_120)
+            // When no buffer is free the frame stays due, and a release ends the wait below.
+            w.present(r.canvas.px)?
+        }
+        events.clear()
+        w.wait(mut events, -1)?
+        for e in events {
+            let outcome: Outcome = match e {
+                .Key(k) => l.on_key(k.sym, k.mods, k.text)
+                .PointerMoved { x, y } => l.hover(layout.row_at(x, y))
+                .PointerLeft => l.hover(.None)
+                .Clicked { x, y } => if layout.row_at(x, y) is .Some(slot) { l.open_row(slot) } else { .Idle }
+                .Scrolled { steps_120 } => l.on_scroll(steps_120)
+                .Dismissed(_) => return .None
+            }
+            match outcome {
+                .Idle => {}
+                .Redraw => w.request_frame()
+                .Cut => { w.reset_compose(); w.request_frame() }
+                .Close => { w.hide()?; w.wait_hidden(blood_ipc_sys.Deadline.after_ms(HIDDEN_MS))?; return .None }
+                .Open { entry } => {
+                    let chosen = try prepare(l.snapshot.entries[entry], t3_bin, session)
+                    match move chosen {
+                        // Still up: the user can read why and choose again.
+                        .Err(why) => { l.problem = why.message(); w.request_frame() }
+                        .Ok(action) => {
+                            // The compositor gives the focus back when the window goes. Only then can what
+                            // starts next take it.
+                            w.hide()?
+                            w.wait_hidden(blood_ipc_sys.Deadline.after_ms(HIDDEN_MS))?
+                            let picked: view Entry = l.snapshot.entries[entry]
+                            return .Some(Chosen { id: picked.id.clone(), title: picked.title.clone(), action })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

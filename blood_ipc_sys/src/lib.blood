@@ -4,6 +4,7 @@ namespace blood_ipc_sys
 /// root; everything else goes through the functions below.
 pub shareable extern service Ipc {
     priv fn poll(fd: i32, events: i32, timeout_ms: i32, mut revents: i32) -> i32 = "bw_poll"
+    priv fn poll_many(fds: [i32], @ptr events: [i32], @ptr mut revents: [i32], timeout_ms: i32) -> i32 = "bw_poll_many"
     priv fn connect(path: [u8], timeout_ms: i32, mut fd: i32) -> i32 = "bw_connect"
     priv fn listen(path: [u8], backlog: i32, mut fd: i32) -> i32 = "bw_listen"
     priv fn accept(listener: i32, mut fd: i32) -> i32 = "bw_accept"
@@ -42,8 +43,8 @@ priv fn Deadline.check(d: Deadline) fails { std.os.Errno } {
     if d.left_ms() == 0 { fail std.os.Errno { code: std.os.ETIMEDOUT } }
 }
 
-const POLLIN: i32 = 1
-const POLLOUT: i32 = 4
+pub const POLLIN: i32 = 1
+pub const POLLOUT: i32 = 4
 const POLLERR: i32 = 8
 const POLLHUP: i32 = 16
 const POLLNVAL: i32 = 32
@@ -77,6 +78,19 @@ pub fn Socket.accept(listener: Socket) -> Option<Socket> needs { Ipc } fails { s
 pub fn Socket.close(move s: Socket) needs { Ipc } {
     let Socket { fd } = move s
     let _ = Ipc.close(fd)
+}
+
+/// Gives up the descriptor, which the caller must close. For protocols that need more than bytes.
+pub fn Socket.into_raw_fd(move s: Socket) -> i32 {
+    let Socket { fd } = move s
+    fd
+}
+
+/// Waits for up to 16 descriptors, `events[i]` being what to wait for on `fds[i]`, and puts what
+/// happened in `revents`. All are 0 when the time runs out; a negative timeout never does.
+pub fn poll_many(fds: [i32], events: [i32], mut revents: [i32], timeout_ms: i32) needs { Ipc } fails { std.os.Errno }
+    requires fds.len() == events.len() && fds.len() == revents.len() {
+    check(Ipc.poll_many(fds, events, mut revents, timeout_ms))?
 }
 
 priv fn wait(fd: i32, events: i32, deadline: Deadline) needs { Ipc } fails { std.os.Errno } {

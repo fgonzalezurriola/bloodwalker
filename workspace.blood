@@ -1,4 +1,4 @@
 Workspace {
-    members: ["blood_fff", "blood_ipc_sys", "blood_sys", "bloodwalker"]
+    members: ["blood_fff", "blood_ipc_sys", "blood_sys", "blood_ui", "blood_wayland", "bloodwalker"]
     toolchain: "0.0.19"
 }

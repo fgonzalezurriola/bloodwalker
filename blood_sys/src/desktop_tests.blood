@@ -1,0 +1,193 @@
+namespace blood_sys
+
+bundle Desktop = { WlOs, Xkb, Font, std.os.Libc, std.sys.SystemFs }
+
+/// How many descriptors this process has open.
+priv fn open_fds() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.list("/proc/self/fd")?.len() }
+
+priv fn recv_error(fd: i32, room: u64) -> i32 needs { WlOs } {
+    let buf: [u8; 16] = [0; 16]
+    let into: Vec<i32> = Vec.filled(room, -1)
+    try { recv_fds(fd, mut buf, mut into)?; 0 } catch { std.os.Errno { code } => code }
+}
+
+test "descriptors travel with bytes and are closed when they do not fit" {
+    provide { Desktop } {
+        let before = open_fds()?
+        let (a, b) = socket_pair()?
+        assert recv_error(b, 8) == std.os.EAGAIN
+        let file = memory_file("hello")?
+        assert send_fd(a, "xy", .Some(file))? == 2
+        let buf: [u8; 16] = [0; 16]
+        let fds: [i32; 8] = [-1; 8]
+        let got = recv_fds(b, mut buf, mut fds)?
+        assert got.bytes == 2 && got.fds == 1
+        let text = std.bytes.Bytes.new()
+        assert text.read_at(fds[0], 0, 5)? == 5
+        assert text.to_str()? == "hello"
+        close_fd(fds[0])
+
+        // No room at all for the descriptor: it is dropped, and reported.
+        send_fd(a, "z", .Some(file))?
+        assert recv_error(b, 0) == CONTROL_TRUNCATED
+        close_fd(file)
+        close_fd(a)
+        assert recv_fds(b, mut buf, mut fds)?.bytes == 0
+        close_fd(b)
+        assert open_fds()? == before
+    }
+}
+
+test "a full socket sends nothing and keeps the descriptor" {
+    provide { Desktop } {
+        let (a, b) = socket_pair()?
+        let chunk = Vec.filled<u8>(65536, 0)
+        let code: i32 = 0
+        while code == 0 { code = try { send_fd(a, chunk, .None)?; 0 } catch { std.os.Errno { code } => code } }
+        assert code == std.os.EAGAIN
+        let file = memory_file("k")?
+        assert try { send_fd(a, "x", .Some(file))?; 0 } catch { std.os.Errno { code } => code } == std.os.EAGAIN
+        let kept = std.bytes.Bytes.new()
+        assert kept.read_at(file, 0, 1)? == 1
+        close_fd(file)
+        close_fd(b)
+        assert try { send_fd(a, "x", .None)?; 0 } catch { std.os.Errno { code } => code } == std.os.EPIPE
+        close_fd(a)
+    }
+}
+
+test "shared pixels: size, bounds and one cleanup" {
+    provide { Desktop } {
+        let before = open_fds()?
+        let m = ShmMap.create(4, 2)?
+        m.copy_from([1, 2, 3, 4, 5, 6, 7, 0xFF00_00FF])?
+        assert try { m.copy_from(Vec.filled<u32>(9, 0))?; 0 } catch { std.os.Errno { code } => code } == std.os.EINVAL
+        let fd = m.dup_fd()?
+        let seen = std.bytes.Bytes.new()
+        assert seen.read_at(fd, 0, 100)? == 32
+        assert std.bytes.load_u32_le(seen, 28) == 0xFF00_00FF
+        close_fd(fd)
+        m.destroy()
+        for size in [(0u32, 5u32), (5, 0), (0xFFFF_FFFF, 0xFFFF_FFFF), (32768, 32768)] {
+            assert try { let bad = ShmMap.create(size.0, size.1)?; bad.destroy(); false } catch { std.os.Errno { .. } => true }
+        }
+        assert open_fds()? == before
+    }
+}
+
+test "timers count, stop and forget" {
+    provide { Desktop } {
+        let t = Timer.create()?
+        defer Timer.close(move t)
+        assert t.drain()? == 0
+        t.arm(0, 1_000_000)?
+        let until = std.perf.now_ns() + 5_000_000
+        while std.perf.now_ns() < until {}
+        assert t.drain()? >= 2
+        t.disarm()?
+        while std.perf.now_ns() < until + 3_000_000 {}
+        assert t.drain()? == 0
+    }
+}
+
+/// A layout with a dead acute, an ñ, modifiers and one key that does not repeat.
+const KEYMAP: str = """
+    xkb_keymap {
+    xkb_keycodes { minimum = 8; maximum = 255; <A> = 38; <N> = 47; <DED> = 48; <RET> = 36; <SHF> = 50; <CTL> = 37; };
+    xkb_types {
+        type "ONE_LEVEL" { modifiers = none; map[none] = Level1; level_name[Level1] = "Any"; };
+        type "TWO_LEVEL" { modifiers = Shift; map[none] = Level1; map[Shift] = Level2; level_name[Level1] = "Base"; level_name[Level2] = "Shift"; };
+    };
+    xkb_compatibility {
+        interpret Shift_L { action = SetMods(modifiers = Shift); };
+        interpret Control_L { action = SetMods(modifiers = Control); };
+    };
+    xkb_symbols {
+        key <A> { type = "TWO_LEVEL", [ a, A ] };
+        key <N> { type = "TWO_LEVEL", [ ntilde, Ntilde ] };
+        key <DED> { type = "ONE_LEVEL", [ dead_acute ] };
+        key <RET> { type = "ONE_LEVEL", repeat = No, [ Return ] };
+        key <SHF> { type = "ONE_LEVEL", repeat = No, [ Shift_L ] };
+        key <CTL> { type = "ONE_LEVEL", repeat = No, [ Control_L ] };
+        modifier_map Shift { <SHF> };
+        modifier_map Control { <CTL> };
+    };
+    };
+    """
+
+priv fn load_error(mut k: Keyboard, text: str, size: u64, format: u32) -> i32 needs { WlOs, Xkb } fails { std.os.Errno } {
+    let fd = memory_file(text)?
+    try { k.load_keymap(fd, size.to_u32(), format)?; 0 } catch { std.os.Errno { code } => code }
+}
+
+test "keys: dead keys, modifiers, repeats and resets" {
+    provide { Desktop } {
+        let before = open_fds()?
+        let k = Keyboard.create()?
+        defer Keyboard.close(move k)
+        assert try { k.key(30, true)?; 0 } catch { std.os.Errno { code } => code } == NO_KEYMAP
+        assert load_error(mut k, KEYMAP, KEYMAP.len(), 1)? == 0
+
+        let a = k.key(30, true)?
+        assert a.text == "a" && a.sym == 'a' && a.repeats && a.mods == Modifiers {}
+        assert k.key(30, false)?.text == ""
+        assert k.key(39, true)?.text == "ñ"
+        // ´ and then a.
+        let dead = k.key(40, true)?
+        assert dead.text == "" && dead.sym == 0
+        k.key(40, false)?
+        assert k.key(30, true)?.text == "á"
+        assert k.key(30, true)?.text == "a"
+        // Shift between the two does not end the sequence.
+        k.key(40, true)?
+        k.key(42, true)?
+        k.update_modifiers(1, 0, 0, 0)
+        let upper = k.key(30, true)?
+        assert upper.text == "Á" && upper.mods.shift() && !upper.mods.ctrl()
+        // A shortcut in the middle keeps its meaning and ends the sequence.
+        k.key(40, true)?
+        k.update_modifiers(4, 0, 0, 0)
+        let shortcut = k.key(30, true)?
+        assert shortcut.mods.ctrl() && shortcut.sym == 'a'
+        k.update_modifiers(0, 0, 0, 0)
+        assert k.key(30, true)?.text == "a"
+        k.key(40, true)?
+        k.reset_compose()
+        assert k.key(30, true)?.text == "a"
+        assert !k.key(28, true)?.repeats
+
+        // A bad keymap keeps the good one, ends the sequence and closes its descriptor.
+        k.key(40, true)?
+        assert load_error(mut k, KEYMAP, KEYMAP.len(), 0)? == std.os.ENOTSUP
+        assert k.key(30, true)?.text == "a"
+        assert load_error(mut k, KEYMAP, KEYMAP.len() + 10, 1)? == std.os.EINVAL
+        assert load_error(mut k, KEYMAP, 0, 1)? == std.os.EINVAL
+        assert load_error(mut k, KEYMAP, 4194305, 1)? == std.os.EINVAL
+        assert load_error(mut k, "nonsense", 8, 1)? == std.os.EINVAL
+        assert k.key(39, true)?.text == "ñ"
+        assert open_fds()? == before
+    }
+}
+
+test "glyphs: letters, accents, symbols from other fonts, and limits" {
+    provide { Desktop } {
+        let f = FontSet.open()?
+        defer FontSet.close(move f)
+        let alpha = Vec.filled<u8>(65536, 0)
+        for style in [FontStyle.Regular, FontStyle.Bold, FontStyle.Mono] {
+            for ch in "añářŽ…⏎↑↓".chars() {
+                let .Some(m) = f.rasterize(style, ch, 16 * 64, mut alpha)? else { fail std.NotFound {} }
+                assert m.w > 0 && m.h > 0 && m.w < 64 && m.h < 64 && m.advance > 0
+                assert alpha.view_of()[0..(m.w * m.h).to_u64()].any({ b => b > 100 })
+            }
+        }
+        let .Some(space) = f.rasterize(.Regular, ' ', 1024, mut alpha)? else { fail std.NotFound {} }
+        assert space.w == 0 && space.advance > 0
+        assert f.rasterize(.Regular, 0x10FFFF, 1024, mut alpha)? is .None
+        let tiny: [u8; 4] = [0; 4]
+        assert try { f.rasterize(.Regular, 'W', 2048, mut tiny)?; 0 } catch { FontError { code } => code } == std.os.ERANGE
+        assert try { f.rasterize(.Regular, 'W', 3, mut alpha)?; 0 } catch { FontError { code } => code } == std.os.EINVAL
+        let line = f.line(.Regular, 1024)?
+        assert line.ascent > 0 && line.descent < 0 && line.cap_height > 0 && line.cap_height < line.ascent
+    }
+}

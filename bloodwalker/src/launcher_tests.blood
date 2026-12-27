@@ -1,0 +1,196 @@
+namespace bloodwalker
+
+bundle Screen = { blood_sys.Font, std.sys.SystemFs }
+
+const PLAIN: blood_sys.Modifiers = blood_sys.Modifiers.from_bits(0)
+const CTRL: blood_sys.Modifiers = blood_sys.Modifiers.from_bits(blood_sys.MOD_CTRL)
+
+priv fn sample_launcher(query: str) -> Launcher {
+    let l = Launcher.new(Snapshot.build(sample_entries(), blood_fff.FrecencyStore.new(), 0), query)
+    l.set_visible(7)
+    l
+}
+
+/// `n` applications called "App 0", "App 1" and so on.
+priv fn many(n: u64) -> Launcher {
+    let l = Launcher.new(Snapshot.build([sample_app("App $i", "", "") for i in 0..n], blood_fff.FrecencyStore.new(), 0), "")
+    l.set_visible(7)
+    l
+}
+
+priv fn write(mut l: Launcher, text: str) -> Outcome { l.on_key(0, PLAIN, text) }
+
+priv fn title_at(l: Launcher, place: u64) -> str {
+    match l.entry_at(place) { .Some(i) => l.snapshot.entries[i].title.clone(), .None => "" }
+}
+
+test "typing searches, and accents make no difference" {
+    let l = sample_launcher("")
+    assert l.total() == 16
+    for part in ["gene", "alo", "gía"] { assert write(mut l, part) == .Redraw }
+    assert l.query == "genealogía" && l.total() == 2
+    assert title_at(l, 0) == "Genealogía de la familia: árbol y fuentes"
+    let shown = l.view()
+    assert shown.rows.len() == 2 && shown.total == 2 && shown.rows[0].tag == "T3 Code"
+    // The highlight covers the accented letter whole.
+    assert shown.rows[0].spans == [blood_ui.Span { start: 0, end: 11 }]
+    // Controls are not text.
+    for bad in ["", "\t", "\u{7f}", "\u{85}"] { assert write(mut l, bad) == .Idle }
+}
+
+test "Backspace takes whole letters, Ctrl+W words and Ctrl+U everything" {
+    let l = sample_launcher("año e\u{301}")
+    assert l.on_key(KEY_BACKSPACE, PLAIN, "\u{8}") == .Cut
+    assert l.query == "año "
+    l.on_key(KEY_BACKSPACE, PLAIN, "")
+    l.on_key(KEY_BACKSPACE, PLAIN, "")
+    l.on_key(KEY_BACKSPACE, PLAIN, "")
+    assert l.query == "a"
+    write(mut l, " dos  tres  ")
+    assert l.on_key('w', CTRL, "\u{17}") == .Cut
+    assert l.query == "a dos  "
+    assert l.on_key('W', CTRL, "") == .Cut
+    assert l.query == "a "
+    write(mut l, "dos")
+    assert l.on_key(KEY_BACKSPACE, CTRL, "") == .Cut
+    assert l.query == "a "
+    assert l.on_key('u', CTRL, "\u{15}") == .Cut
+    assert l.query == "" && l.total() == 16
+    assert l.on_key('u', CTRL, "") == .Idle && l.on_key(KEY_BACKSPACE, PLAIN, "") == .Idle && l.on_key('w', CTRL, "") == .Idle
+}
+
+test "a query stops growing at its limit" {
+    let l = sample_launcher("")
+    for _ in 0..50 { write(mut l, "ñandú y más ñandú y más ") }
+    assert l.query.len() <= 1024 && l.query.len() > 1015
+}
+
+test "keys move the choice, stop at both ends and carry the view along" {
+    let l = sample_launcher("")
+    assert l.on_key(KEY_UP, PLAIN, "") == .Idle
+    assert l.on_key(KEY_DOWN, PLAIN, "") == .Redraw && l.on_key('n', CTRL, "") == .Redraw
+    assert l.selected == 2 && l.first == 0
+    assert l.on_key('p', CTRL, "") == .Redraw
+    assert l.selected == 1
+    assert l.on_key(KEY_PAGE_DOWN, PLAIN, "") == .Redraw
+    assert l.selected == 8 && l.first == 2
+    l.on_key(KEY_PAGE_DOWN, PLAIN, "")
+    assert l.selected == 15 && l.first == 9
+    assert l.on_key(KEY_PAGE_DOWN, PLAIN, "") == .Idle && l.on_key(KEY_DOWN, PLAIN, "") == .Idle
+    // Typing goes back to the best result.
+    write(mut l, "e")
+    assert l.selected == 0 && l.first == 0
+    l.on_key(KEY_PAGE_DOWN, PLAIN, "")
+    l.on_key(KEY_PAGE_UP, PLAIN, "")
+    assert l.selected == 0 && l.first == 0
+}
+
+test "Enter, function keys and Esc" {
+    let l = sample_launcher("")
+    l.step(9)
+    let first = l.first
+    assert first == 3
+    for key in [KEY_RETURN, KEY_KP_ENTER, KEY_ISO_ENTER] { assert l.on_key(key, PLAIN, "\r") == Outcome.Open { entry: l.entry_at(9) ?? 99 } }
+    // F1 to F4 go by the rows in view, not by the best results.
+    for i in 0u32..4 { assert l.on_key(KEY_F1 + i, PLAIN, "") == Outcome.Open { entry: l.entry_at(first + i.to_u64()) ?? 99 } }
+    assert l.on_key(KEY_F1 + 4, PLAIN, "") == .Idle
+    assert l.on_key(KEY_ESCAPE, PLAIN, "\u{1b}") == .Close
+    // With one result there is no second one to open, and with none there is nothing.
+    let one = sample_launcher("zathura")
+    assert one.total() == 1 && one.on_key(KEY_F1 + 1, PLAIN, "") == .Idle
+    let none = sample_launcher("zzzznotfound")
+    assert none.on_key(KEY_RETURN, PLAIN, "") == .Idle && none.on_key(KEY_F1, PLAIN, "") == .Idle
+    assert none.on_key(KEY_DOWN, PLAIN, "") == .Idle && none.on_key(KEY_PAGE_UP, PLAIN, "") == .Idle
+    assert none.view().rows.len() == 0
+}
+
+test "shortcuts that are not ours type nothing" {
+    let l = sample_launcher("a")
+    for bits in [blood_sys.MOD_CTRL, blood_sys.MOD_ALT, blood_sys.MOD_SUPER, blood_sys.MOD_CTRL | blood_sys.MOD_ALT] {
+        assert l.on_key('k', blood_sys.Modifiers.from_bits(bits), "k") == .Idle
+    }
+    assert l.on_key('w', blood_sys.Modifiers.from_bits(blood_sys.MOD_CTRL | blood_sys.MOD_ALT), "w") == .Idle
+    assert l.query == "a"
+    assert l.on_key('K', blood_sys.Modifiers.from_bits(blood_sys.MOD_SHIFT), "K") == .Redraw
+    assert l.query == "aK"
+}
+
+test "the pointer marks and opens the row it is on" {
+    let l = sample_launcher("")
+    l.step(9)
+    assert l.hover(.Some(0)) == .Redraw && l.hover(.Some(0)) == .Idle
+    assert l.view().hovered == .Some(3) && l.selected == 9
+    assert l.open_row(0) == Outcome.Open { entry: l.entry_at(3) ?? 99 }
+    assert l.open_row(7) == .Idle
+    assert l.hover(.None) == .Redraw && l.hover(.None) == .Idle
+    let few = sample_launcher("genealogia")
+    assert few.hover(.Some(4)) == .Idle && few.open_row(4) == .Idle
+}
+
+test "the wheel moves the view and keeps the choice in it" {
+    let l = sample_launcher("")
+    // A touchpad moves in small steps, which add up.
+    for _ in 0..3 { assert l.on_scroll(15) == .Idle }
+    assert l.on_scroll(15) == .Redraw
+    assert l.first == 1 && l.selected == 1
+    assert l.on_scroll(120) == .Redraw && l.first == 3
+    assert l.on_scroll(std.i32.MAX) == .Redraw
+    assert l.first == 9 && l.selected == 9
+    assert l.on_scroll(120) == .Idle
+    assert l.on_scroll(std.i32.MIN) == .Redraw
+    assert l.first == 0 && l.selected == 6
+}
+
+test "every result can be reached, past those ranked at first" {
+    let l = many(700)
+    assert l.total() == 700
+    l.step(1_000_000)
+    assert l.selected == 699 && l.first == 693 && l.view().rows.len() == 7
+    let far = many(700)
+    far.on_scroll(120 * 400)
+    assert far.first == 693 && far.entry_at(699) is .Some(_)
+}
+
+test "a window too small for rows can still be typed in and used" {
+    let l = sample_launcher("")
+    l.set_visible(0)
+    write(mut l, "zathura")
+    assert l.view().rows.len() == 0 && l.on_scroll(500) == .Idle && l.open_row(0) == .Idle
+    assert l.on_key(KEY_RETURN, PLAIN, "") == Outcome.Open { entry: l.entry_at(0) ?? 99 }
+}
+
+test "windows borrow the icon of their application" {
+    let app = sample_app("Firefox", "", "")
+    app.id = "desktop:org.mozilla.firefox.desktop"
+    app.icon = "firefox-logo"
+    let entries: Vec<Entry> = [app, sample_window(1, "Praga", "org.mozilla.Firefox"), sample_window(2, "Other", "unknown-app"), sample_thread(3, "T", "p", 0)]
+    link_window_icons(mut entries)
+    assert entries[1].icon == "firefox-logo" && entries[2].icon == "unknown-app" && entries[3].icon == ""
+}
+
+priv fn still_of(query: str, o: StillOptions) -> Still needs { blood_sys.Font, std.sys.Fs } fails { DisplayError } {
+    render_still(Snapshot.build(sample_entries(), blood_fff.FrecencyStore.new(), 0), query, o, Session {})?
+}
+
+test "stills repeat exactly, and follow the query, the scale and the choice" {
+    provide { Screen } {
+        let a = still_of("genealogia", StillOptions {})?
+        let b = still_of("genealogia", StillOptions {})?
+        assert a.w == 680 && a.h == 480 && a.hash == b.hash && std.bytes.cmp(a.png, b.png) == .Equal
+        assert still_of("", StillOptions {})?.hash != a.hash
+        assert still_of("genealogia", StillOptions { select: 1 })?.hash != a.hash
+        let large = still_of("genealogia", StillOptions { scale_120: 180 })?
+        assert large.w == 1020 && large.h == 720 && large.hash != a.hash
+        // The smallest there is.
+        assert still_of("", StillOptions { w: 1, h: 1, select: 1_000_000 })?.w == 1
+    }
+}
+
+test "options of a still: sizes, scales and mistakes" {
+    let a = parse_args(["out.png", "--query", "a b", "--width", "300", "--height", "200", "--scale", "1.5", "--select", "2", "--fixture"])?
+    assert a.words == ["out.png"] && a.query == "a b" && a.fixture
+    assert a.still.w == 300 && a.still.h == 200 && a.still.scale_120 == 180 && a.still.select == 2
+    for bad in ["0", "0.1", "5", "nan", "inf", "-1", "x", ""] { assert (try parse_scale(bad)).is_err() }
+    for bad in ["0", "4097", "x", "1.5"] { assert (try parse_side("--width", bad)).is_err() }
+    assert parse_scale("0.25")? == 30 && parse_scale("4")? == 480
+}

@@ -1,0 +1,410 @@
+namespace blood_wayland
+
+/// The newest version this client implements of a global, or 0 for one it does not bind.
+pub fn implemented_version(iface: Iface) -> u32 {
+    match iface {
+        .Compositor => 6
+        .Shm => 2
+        .LayerShell => 5
+        .Seat => 9
+        .Output => 4
+        .FractionalManager | .Viewporter | .Presentation => 1
+        .Display | .Registry | .Callback | .ShmPool | .Buffer | .Surface | .LayerSurface | .Keyboard | .Pointer => 0
+        .FractionalScale | .Viewport | .PresentationFeedback => 0
+    }
+}
+
+pub fn global_name(iface: Iface) -> str {
+    match iface {
+        .Compositor => "wl_compositor"
+        .Shm => "wl_shm"
+        .LayerShell => "zwlr_layer_shell_v1"
+        .Seat => "wl_seat"
+        .Output => "wl_output"
+        .FractionalManager => "wp_fractional_scale_manager_v1"
+        .Viewporter => "wp_viewporter"
+        .Presentation => "wp_presentation"
+        _ => ""
+    }
+}
+
+const GLOBALS: [Iface; 8] = [
+    .Compositor, .Shm, .LayerShell, .Seat, .Output, .FractionalManager, .Viewporter, .Presentation
+]
+
+/// The global a registry calls `name`, when this client uses it.
+pub fn iface_of_global(name: str) -> Option<Iface> {
+    for g in GLOBALS { if global_name(g) == name { return .Some(g) } }
+    .None
+}
+
+/// The version to bind: what both sides know. 0 means not to.
+pub fn negotiate(iface: Iface, advertised: u32) -> u32 { std.num.min(advertised, implemented_version(iface)) }
+
+pub const LAYER_OVERLAY: u32 = 3
+pub const KEYBOARD_EXCLUSIVE: u32 = 1
+pub const SEAT_POINTER: u32 = 1
+pub const SEAT_KEYBOARD: u32 = 2
+const ARGB8888: u32 = 0
+
+/// An event worth acting on. `id` is the object it is for. Coordinates are 24.8 fixed point.
+@derive(Copy)
+pub enum Event {
+    Global { name: u32, iface: Iface, version: u32 }
+    GlobalRemove { name: u32 }
+    CallbackDone { id: u32 }
+    BufferRelease { id: u32 }
+    SurfaceEnter { id: u32, output: u32 }
+    SurfaceLeave { id: u32, output: u32 }
+    PreferredBufferScale { id: u32, factor: i32 }
+    PreferredFractionalScale { id: u32, scale_120: u32 }
+    LayerConfigure { id: u32, serial: u32, w: u32, h: u32 }
+    LayerClosed { id: u32 }
+    SeatCapabilities { id: u32, capabilities: u32 }
+    /// `fd` is the receiver's to close.
+    Keymap { id: u32, format: u32, fd: i32, size: u32 }
+    KeyboardEnter { id: u32, surface: u32 }
+    KeyboardLeave { id: u32, surface: u32 }
+    Key { id: u32, code: u32, pressed: bool }
+    KeyModifiers { id: u32, depressed: u32, latched: u32, locked: u32, group: u32 }
+    /// `rate` keys a second after `delay` milliseconds.
+    KeyRepeat { id: u32, rate: i32, delay: i32 }
+    PointerEnter { id: u32, surface: u32, x: i32, y: i32 }
+    PointerLeave { id: u32, surface: u32 }
+    PointerMotion { id: u32, x: i32, y: i32 }
+    PointerButton { id: u32, button: u32, pressed: bool }
+    PointerAxis { id: u32, axis: u32, value: i32 }
+    /// Whole wheel steps, from compositors older than `PointerAxis120`.
+    PointerAxisDiscrete { id: u32, axis: u32, steps: i32 }
+    PointerAxis120 { id: u32, axis: u32, value: i32 }
+    PointerFrame { id: u32 }
+    OutputScale { id: u32, factor: i32 }
+    PresentationClock { clock: u32 }
+    Presented { id: u32, at_ns: u64 }
+    PresentDiscarded { id: u32 }
+}
+
+/// The next event worth acting on. The rest are checked, passed over and their descriptors closed,
+/// as are events for objects already destroyed. The connection's own events are answered here.
+pub fn Conn.next_event(mut c: Conn) -> Option<Event> needs { blood_sys.WlOs } fails { WireError } {
+    loop {
+        let .Some(f) = c.next_frame()? else { return .None }
+        if f.iface == .Display { c.on_display(f)?; continue }
+        if !f.alive { close_frame_fd(f); continue }
+        let read = read_event(f, c.body(f))
+        if read is .None { close_frame_fd(f); continue }
+        // These end with their event; the compositor lets go of the id next.
+        if read is .Some(.CallbackDone { .. }) || read is .Some(.Presented { .. }) || read is .Some(.PresentDiscarded { .. }) {
+            c.objects.retire(f.object)?
+        }
+        return read
+    }
+}
+
+priv fn close_frame_fd(f: Frame) needs { blood_sys.WlOs } { if f.fd is .Some(fd) { blood_sys.close_fd(fd) } }
+
+fn Conn.on_display(mut c: Conn, f: Frame) needs { blood_sys.WlOs } fails { WireError } {
+    let a = Args.new(c.body(f))
+    if f.opcode == 0 {
+        let object = a.uint()
+        let code = a.uint()
+        let message = a.text()
+        c.shut_down()
+        fail .Protocol { object, code, message }
+    }
+    let id = a.uint()
+    c.objects.release(id) catch { e => { c.shut_down(); fail e } }
+}
+
+/// Reads arguments from a body that `fits_signature`, so nothing here can run out.
+@derive(Copy)
+struct Args { r: std.bytes.Reader }
+
+fn Args.new(body: [u8]) -> Args { Args { r: std.bytes.Reader.new(body) } }
+fn Args.uint(mut a: Args) -> u32 { a.r.u32_le() ?? 0 }
+fn Args.int(mut a: Args) -> i32 { a.r.i32_le() ?? 0 }
+fn Args.text(mut a: Args) -> str {
+    let len = a.uint().to_u64()
+    let .Some(bytes) = a.r.take(len) else { return "" }
+    let text = std.text.from_utf8_lossy(bytes[0..len.saturating_sub(1)])
+    let _ = a.r.skip((4 - len % 4) % 4)
+    text
+}
+
+priv fn read_event(f: Frame, body: [u8]) -> Option<Event> {
+    let id = f.object
+    let a = Args.new(body)
+    match f.iface {
+        .Registry => {
+            let name = a.uint()
+            if f.opcode == 1 { return .Some(.GlobalRemove { name }) }
+            let .Some(iface) = iface_of_global(a.text()) else { return .None }
+            .Some(.Global { name, iface, version: a.uint() })
+        }
+        .Callback => .Some(.CallbackDone { id })
+        .Buffer => .Some(.BufferRelease { id })
+        .Surface => match f.opcode {
+            0 => .Some(.SurfaceEnter { id, output: a.uint() })
+            1 => .Some(.SurfaceLeave { id, output: a.uint() })
+            2 => .Some(.PreferredBufferScale { id, factor: a.int() })
+            _ => .None
+        }
+        .FractionalScale => .Some(.PreferredFractionalScale { id, scale_120: a.uint() })
+        .LayerSurface => {
+            if f.opcode == 1 { return .Some(.LayerClosed { id }) }
+            let serial = a.uint()
+            let w = a.uint()
+            .Some(.LayerConfigure { id, serial, w, h: a.uint() })
+        }
+        .Seat => if f.opcode == 0 { .Some(.SeatCapabilities { id, capabilities: a.uint() }) } else { .None }
+        .Keyboard => read_keyboard(f, mut a)
+        .Pointer => read_pointer(f, mut a)
+        .Output => if f.opcode == 3 { .Some(.OutputScale { id, factor: a.int() }) } else { .None }
+        .Presentation => .Some(.PresentationClock { clock: a.uint() })
+        .PresentationFeedback => match f.opcode {
+            1 => {
+                let high = a.uint().to_u64()
+                let secs = (high << 32) | a.uint().to_u64()
+                .Some(.Presented { id, at_ns: secs.saturating_mul(1_000_000_000).saturating_add(a.uint().to_u64()) })
+            }
+            2 => .Some(.PresentDiscarded { id })
+            _ => .None
+        }
+        .Display | .Compositor | .Shm | .ShmPool | .LayerShell | .FractionalManager | .Viewporter | .Viewport => .None
+    }
+}
+
+priv fn read_keyboard(f: Frame, mut a: Args) -> Option<Event> {
+    let id = f.object
+    let first = a.uint()
+    match f.opcode {
+        0 => {
+            let .Some(fd) = f.fd else { return .None }
+            .Some(.Keymap { id, format: first, fd, size: a.uint() })
+        }
+        // The keys already down on entering were pressed for someone else, so they are not read.
+        1 => .Some(.KeyboardEnter { id, surface: a.uint() })
+        2 => .Some(.KeyboardLeave { id, surface: a.uint() })
+        3 => {
+            let _ = a.uint()
+            let code = a.uint()
+            .Some(.Key { id, code, pressed: a.uint() == 1 })
+        }
+        4 => {
+            let depressed = a.uint()
+            let latched = a.uint()
+            let locked = a.uint()
+            .Some(.KeyModifiers { id, depressed, latched, locked, group: a.uint() })
+        }
+        5 => .Some(.KeyRepeat { id, rate: first.cast_signed(), delay: a.int() })
+        _ => .None
+    }
+}
+
+priv fn read_pointer(f: Frame, mut a: Args) -> Option<Event> {
+    let id = f.object
+    if f.opcode == 5 { return .Some(.PointerFrame { id }) }
+    let first = a.uint()
+    match f.opcode {
+        0 => {
+            let surface = a.uint()
+            let x = a.int()
+            .Some(.PointerEnter { id, surface, x, y: a.int() })
+        }
+        1 => .Some(.PointerLeave { id, surface: a.uint() })
+        2 => {
+            let x = a.int()
+            .Some(.PointerMotion { id, x, y: a.int() })
+        }
+        3 => {
+            let _ = a.uint()
+            let button = a.uint()
+            .Some(.PointerButton { id, button, pressed: a.uint() == 1 })
+        }
+        4 => {
+            let axis = a.uint()
+            .Some(.PointerAxis { id, axis, value: a.int() })
+        }
+        8 => .Some(.PointerAxisDiscrete { id, axis: first, steps: a.int() })
+        9 => .Some(.PointerAxis120 { id, axis: first, value: a.int() })
+        _ => .None
+    }
+}
+
+/// A new object of `iface`, at the version its maker `parent` was bound at.
+fn Conn.make(mut c: Conn, parent: u32, iface: Iface) -> u32 needs { blood_sys.WlOs } fails { WireError } {
+    let version = if c.objects.find(parent) is .Some(o) { o.version } else { 1 }
+    c.make_versioned(iface, version)?
+}
+
+fn Conn.make_versioned(mut c: Conn, iface: Iface, version: u32) -> u32 needs { blood_sys.WlOs } fails { WireError } {
+    if !c.is_open() { fail .Closed }
+    c.objects.allocate(iface, version) catch { e => { c.shut_down(); fail e } }
+}
+
+/// Sends a request that destroys `id`.
+fn Conn.end(mut c: Conn, id: u32, iface: Iface, since: u32, op: u32) needs { blood_sys.WlOs } fails { WireError } {
+    c.send(id, iface, since, op, [])?
+    c.objects.retire(id)?
+}
+
+/// The version `id` was bound at, or 0 when it is not alive.
+pub fn Conn.version_of(c: Conn, id: u32) -> u32 {
+    if c.objects.find(id) is .Some(o) && o.state == .Alive { o.version } else { 0 }
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_u32_le(text.len().to_u32() + 1)
+    out.push_str(text)
+    out.push_byte(0)
+    while out.len() % 4 != 0 { out.push_byte(0) }
+}
+
+/// Asks for a `CallbackDone` once the compositor has taken everything sent before.
+pub fn Conn.sync(mut c: Conn) -> u32 needs { blood_sys.WlOs } fails { WireError } {
+    let id = c.make(DISPLAY_ID, .Callback)?
+    c.send(DISPLAY_ID, .Display, 1, 0, [id])?
+    id
+}
+
+pub fn Conn.get_registry(mut c: Conn) -> u32 needs { blood_sys.WlOs } fails { WireError } {
+    let id = c.make(DISPLAY_ID, .Registry)?
+    c.send(DISPLAY_ID, .Display, 1, 1, [id])?
+    id
+}
+
+/// Binds global `name` at `version`, which `negotiate` chose.
+pub fn Conn.bind(mut c: Conn, registry: u32, name: u32, iface: Iface, version: u32) -> u32 needs { blood_sys.WlOs } fails { WireError } {
+    let id = c.make_versioned(iface, version)?
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(name)
+    push_text(mut body, global_name(iface))
+    body.push_u32_le(version)
+    body.push_u32_le(id)
+    c.send_raw(registry, .Registry, 1, 0, body, .None)?
+    id
+}
+
+pub fn Conn.create_surface(mut c: Conn, compositor: u32) -> u32 needs { blood_sys.WlOs } fails { WireError } {
+    let id = c.make(compositor, .Surface)?
+    c.send(compositor, .Compositor, 1, 0, [id])?
+    id
+}
+
+pub fn Conn.destroy_surface(mut c: Conn, id: u32) needs { blood_sys.WlOs } fails { WireError } { c.end(id, .Surface, 1, 0)? }
+
+pub fn Conn.attach(mut c: Conn, surface: u32, buffer: u32) needs { blood_sys.WlOs } fails { WireError } {
+    c.send(surface, .Surface, 1, 1, [buffer, 0, 0])?
+}
+
+/// Marks the whole of a buffer of `w * h` pixels as changed. Before version 4 damage is in surface
+/// coordinates, where the same numbers cover at least as much.
+pub fn Conn.damage_all(mut c: Conn, surface: u32, w: u32, h: u32) needs { blood_sys.WlOs } fails { WireError } {
+    let op: u32 = if c.version_of(surface) >= 4 { 9 } else { 2 }
+    c.send(surface, .Surface, if op == 9 { 4 } else { 1 }, op, [0, 0, w, h])?
+}
+
+pub fn Conn.frame(mut c: Conn, surface: u32) -> u32 needs { blood_sys.WlOs } fails { WireError } {
+    let id = c.make_versioned(.Callback, 1)?
+    c.send(surface, .Surface, 1, 3, [id])?
+    id
+}
+
+pub fn Conn.commit(mut c: Conn, surface: u32) needs { blood_sys.WlOs } fails { WireError } { c.send(surface, .Surface, 1, 6, [])? }
+
+pub fn Conn.set_buffer_scale(mut c: Conn, surface: u32, scale: u32) needs { blood_sys.WlOs } fails { WireError } {
+    c.send(surface, .Surface, 3, 8, [scale])?
+}
+
+/// A buffer over all of `fd`, `w * h` pixels without padding. `fd` is taken over.
+pub fn Conn.create_buffer(mut c: Conn, shm: u32, fd: i32, w: u32, h: u32) -> u32 needs { blood_sys.WlOs } fails { WireError } {
+    let pool = c.make(shm, .ShmPool) catch { e => { blood_sys.close_fd(fd); fail e } }
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(pool)
+    body.push_u32_le(w * h * 4)
+    c.send_raw(shm, .Shm, 1, 0, body, .Some(fd))?
+    let id = c.make(pool, .Buffer)?
+    c.send(pool, .ShmPool, 1, 0, [id, 0, w, h, w * 4, ARGB8888])?
+    // The buffer keeps the memory; the pool is not needed again.
+    c.end(pool, .ShmPool, 1, 1)?
+    id
+}
+
+pub fn Conn.destroy_buffer(mut c: Conn, id: u32) needs { blood_sys.WlOs } fails { WireError } { c.end(id, .Buffer, 1, 0)? }
+
+/// Gives `surface` the layer role, on the output the compositor chooses.
+pub fn Conn.get_layer_surface(mut c: Conn, shell: u32, surface: u32, layer: u32, name: str) -> u32 needs { blood_sys.WlOs } fails { WireError } {
+    let id = c.make(shell, .LayerSurface)?
+    let body = std.bytes.Bytes.new()
+    for word in [id, surface, 0, layer] { body.push_u32_le(word) }
+    push_text(mut body, name)
+    c.send_raw(shell, .LayerShell, 1, 0, body, .None)?
+    id
+}
+
+pub fn Conn.set_layer_size(mut c: Conn, id: u32, w: u32, h: u32) needs { blood_sys.WlOs } fails { WireError } {
+    c.send(id, .LayerSurface, 1, 0, [w, h])?
+}
+pub fn Conn.set_layer_anchor(mut c: Conn, id: u32, edges: u32) needs { blood_sys.WlOs } fails { WireError } {
+    c.send(id, .LayerSurface, 1, 1, [edges])?
+}
+pub fn Conn.set_exclusive_zone(mut c: Conn, id: u32, zone: i32) needs { blood_sys.WlOs } fails { WireError } {
+    c.send(id, .LayerSurface, 1, 2, [zone.cast_unsigned()])?
+}
+pub fn Conn.set_keyboard_interactivity(mut c: Conn, id: u32, how: u32) needs { blood_sys.WlOs } fails { WireError } {
+    c.send(id, .LayerSurface, 1, 4, [how])?
+}
+pub fn Conn.ack_configure(mut c: Conn, id: u32, serial: u32) needs { blood_sys.WlOs } fails { WireError } {
+    c.send(id, .LayerSurface, 1, 6, [serial])?
+}
+pub fn Conn.destroy_layer_surface(mut c: Conn, id: u32) needs { blood_sys.WlOs } fails { WireError } { c.end(id, .LayerSurface, 1, 7)? }
+
+pub fn Conn.get_pointer(mut c: Conn, seat: u32) -> u32 needs { blood_sys.WlOs } fails { WireError } {
+    let id = c.make(seat, .Pointer)?
+    c.send(seat, .Seat, 1, 0, [id])?
+    id
+}
+pub fn Conn.get_keyboard(mut c: Conn, seat: u32) -> u32 needs { blood_sys.WlOs } fails { WireError } {
+    let id = c.make(seat, .Keyboard)?
+    c.send(seat, .Seat, 1, 1, [id])?
+    id
+}
+
+/// Lets go of a seat, keyboard, pointer or output. Older versions have no request for that, and
+/// the object then stays, unused, for as long as the connection.
+pub fn Conn.release_device(mut c: Conn, id: u32) needs { blood_sys.WlOs } fails { WireError } {
+    let .Some(o) = c.objects.find(id) else { return }
+    if o.state != .Alive { return }
+    match o.iface {
+        .Keyboard => if o.version >= 3 { c.end(id, .Keyboard, 3, 0)? }
+        .Pointer => if o.version >= 3 { c.end(id, .Pointer, 3, 1)? }
+        .Seat => if o.version >= 5 { c.end(id, .Seat, 5, 3)? }
+        .Output => if o.version >= 3 { c.end(id, .Output, 3, 0)? }
+        _ => {}
+    }
+}
+
+pub fn Conn.get_fractional_scale(mut c: Conn, manager: u32, surface: u32) -> u32 needs { blood_sys.WlOs } fails { WireError } {
+    let id = c.make(manager, .FractionalScale)?
+    c.send(manager, .FractionalManager, 1, 1, [id, surface])?
+    id
+}
+pub fn Conn.destroy_fractional_scale(mut c: Conn, id: u32) needs { blood_sys.WlOs } fails { WireError } { c.end(id, .FractionalScale, 1, 0)? }
+
+pub fn Conn.get_viewport(mut c: Conn, viewporter: u32, surface: u32) -> u32 needs { blood_sys.WlOs } fails { WireError } {
+    let id = c.make(viewporter, .Viewport)?
+    c.send(viewporter, .Viewporter, 1, 1, [id, surface])?
+    id
+}
+/// Shows the buffer at `w * h` logical pixels, whatever its own size.
+pub fn Conn.set_destination(mut c: Conn, viewport: u32, w: u32, h: u32) needs { blood_sys.WlOs } fails { WireError } {
+    c.send(viewport, .Viewport, 1, 2, [w, h])?
+}
+pub fn Conn.destroy_viewport(mut c: Conn, id: u32) needs { blood_sys.WlOs } fails { WireError } { c.end(id, .Viewport, 1, 0)? }
+
+/// Asks when the next commit of `surface` reaches the screen: `Presented` or `PresentDiscarded`.
+pub fn Conn.present_feedback(mut c: Conn, presentation: u32, surface: u32) -> u32 needs { blood_sys.WlOs } fails { WireError } {
+    let id = c.make(presentation, .PresentationFeedback)?
+    c.send(presentation, .Presentation, 1, 1, [surface, id])?
+    id
+}

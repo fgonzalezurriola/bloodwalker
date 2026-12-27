@@ -61,6 +61,28 @@ int32_t bw_poll(int32_t fd, int32_t events, int32_t timeout_ms, int32_t *revents
     }
 }
 
+/* Waits for any of `n` descriptors, each with its own events, or for ever with a negative timeout.
+ * Every revents is 0 when the time runs out. A negative descriptor is passed over. */
+int32_t bw_poll_many(const int32_t *fds, size_t n, const int32_t *events, int32_t *revents, int32_t timeout_ms) {
+    enum { MOST = 16 };
+    if (n > MOST) return EINVAL;
+    struct pollfd p[MOST];
+    for (size_t i = 0; i < n; i++) {
+        p[i] = (struct pollfd){ .fd = fds[i], .events = (short)events[i] };
+        revents[i] = 0;
+    }
+    int64_t end = now_ms() + timeout_ms;
+    for (;;) {
+        int64_t left = end - now_ms();
+        int got = poll(p, (nfds_t)n, timeout_ms < 0 ? -1 : left > 0 ? (int)left : 0);
+        if (got >= 0) {
+            for (size_t i = 0; i < n && got > 0; i++) revents[i] = p[i].revents;
+            return 0;
+        }
+        if (errno != EINTR) return errno;
+    }
+}
+
 int32_t bw_connect(const uint8_t *path, size_t len, int32_t timeout_ms, int32_t *out_fd) {
     *out_fd = -1;
     struct sockaddr_un addr;

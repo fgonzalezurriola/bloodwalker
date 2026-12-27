@@ -1,0 +1,256 @@
+namespace blood_ui
+
+const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+
+priv fn push_chunk(mut out: std.bytes.Bytes, kind: str, body: [u8]) {
+    out.push_u32_be(body.len().to_u32())
+    let from = out.len()
+    out.push_str(kind)
+    out.push_bytes(body)
+    let crc = std.hash.crc32(out.view_range(from, out.len()))
+    out.push_u32_be(crc)
+}
+
+/// One premultiplied channel as PNG has it, independent of alpha.
+@inline
+priv fn undo_alpha(channel: u32, alpha: u32) -> u8 {
+    if alpha == 0 { 0 } else { std.num.min((channel * 255 + alpha / 2) / alpha, 255).to_u8() }
+}
+
+/// The canvas as an 8-bit RGBA PNG. The same pixels always give the same bytes.
+pub fn encode_png(c: Canvas) -> std.bytes.Bytes requires c.w > 0 && c.h > 0 {
+    let raw = std.bytes.Bytes.with_capacity((c.w.to_u64() * 4 + 1) * c.h.to_u64())
+    for y in 0..c.h.to_u64() {
+        raw.push_byte(0)
+        for x in 0..c.w.to_u64() {
+            let p = c.px[y * c.w.to_u64() + x]
+            let a = p >> 24
+            raw.push_byte(undo_alpha((p >> 16) & 0xFF, a))
+            raw.push_byte(undo_alpha((p >> 8) & 0xFF, a))
+            raw.push_byte(undo_alpha(p & 0xFF, a))
+            raw.push_byte(a.to_u8())
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(SIGNATURE)
+    let header = std.bytes.Bytes.new()
+    header.push_u32_be(c.w)
+    header.push_u32_be(c.h)
+    // Eight bits, RGBA, and the only compression, filtering and order that need no more said.
+    header.push_bytes([8, 6, 0, 0, 0])
+    push_chunk(mut out, "IHDR", header)
+    push_chunk(mut out, "IDAT", std.compress.deflate.deflate_zlib(raw))
+    push_chunk(mut out, "IEND", [])
+    out
+}
+
+/// A picture: premultiplied ARGB, row by row.
+pub struct Image {
+    pub w: u32
+    pub h: u32
+    pub px: Vec<u32>
+}
+
+/// The largest icon read, on either side.
+pub const MAX_ICON_SIDE: u32 = 256
+/// The most an icon may inflate to.
+pub const MAX_ICON_BYTES: u64 = 2097152
+
+@derive(Copy, Eq, Show)
+pub enum PngError {
+    NotPng
+    /// Broken: a bad checksum, a chunk out of place, too little data.
+    Malformed
+    /// Valid, but interlaced or of a kind this decoder does not know.
+    Unsupported
+    /// Past `MAX_ICON_SIDE` or `MAX_ICON_BYTES`.
+    TooLarge
+}
+
+@derive(Copy)
+struct Header { w: u32, h: u32, depth: u32, kind: u32 }
+
+/// Samples in a pixel of colour type `kind`, or 0 for a type or a depth PNG does not have.
+priv fn channels(kind: u32, depth: u32) -> u32 {
+    let deep = depth == 8 || depth == 16
+    match kind {
+        0 => if deep || depth == 1 || depth == 2 || depth == 4 { 1 } else { 0 }
+        2 => if deep { 3 } else { 0 }
+        3 => if depth == 8 || depth == 1 || depth == 2 || depth == 4 { 1 } else { 0 }
+        4 => if deep { 2 } else { 0 }
+        6 => if deep { 4 } else { 0 }
+        _ => 0
+    }
+}
+
+priv fn read_header(body: [u8]) -> Header fails { PngError } {
+    if body.len() != 13 { fail .Malformed }
+    let h = Header { w: std.bytes.load_u32_be(body, 0), h: std.bytes.load_u32_be(body, 4), depth: body[8].to_u32(), kind: body[9].to_u32() }
+    if h.w == 0 || h.h == 0 || channels(h.kind, h.depth) == 0 || body[10] != 0 || body[11] != 0 || body[12] > 1 { fail .Malformed }
+    if h.w > MAX_ICON_SIDE || h.h > MAX_ICON_SIDE { fail .TooLarge }
+    if body[12] == 1 { fail .Unsupported }
+    h
+}
+
+/// Reads a PNG of at most 256 by 256 pixels. The size is checked before anything is inflated, and
+/// inflating stops at exactly what a picture of that size takes.
+pub fn decode_png(file: [u8]) -> Image fails { PngError } {
+    if file.len() < 8 || std.bytes.cmp(file[0..8], SIGNATURE) != .Equal { fail .NotPng }
+    let header: Option<Header> = .None
+    let packed = std.bytes.Bytes.new()
+    let palette: Vec<u8> = []
+    let clear: Vec<u8> = []
+    let at: u64 = 8
+    loop {
+        if file.len() - at < 12 { fail .Malformed }
+        let len = std.bytes.load_u32_be(file, at).to_u64()
+        if len > file.len() - at - 12 { fail .Malformed }
+        let kind: [u8] = file[at + 4..at + 8]
+        let body: [u8] = file[at + 8..at + 8 + len]
+        if std.hash.crc32(file[at + 4..at + 8 + len]) != std.bytes.load_u32_be(file, at + 8 + len) { fail .Malformed }
+        at += len + 12
+        let word = std.bytes.load_u32_be(kind, 0)
+        if header is .None {
+            if word != IHDR { fail .Malformed }
+            header = .Some(read_header(body)?)
+            continue
+        }
+        if word == IEND { break }
+        match word {
+            IDAT => packed.push_bytes(body)
+            PLTE => {
+                if len == 0 || len > 768 || len % 3 != 0 || palette.len() > 0 { fail .Malformed }
+                palette = body.to_vec()
+            }
+            TRNS => { if len > 256 { fail .Malformed }; clear = body.to_vec() }
+            // Lower case first: anyone may skip it. Upper case, or a second header: nobody may.
+            _ => if kind[0] & 32 == 0 { fail .Malformed }
+        }
+    }
+    let .Some(h) = header else { fail .Malformed }
+    if h.kind == 3 && palette.len() == 0 { fail .Malformed }
+    let row = (h.w * channels(h.kind, h.depth) * h.depth + 7) / 8
+    let want = (row.to_u64() + 1) * h.h.to_u64()
+    if want > MAX_ICON_BYTES { fail .TooLarge }
+    let raw = std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options { max_out: want, size_hint: want }) catch {
+        std.compress.deflate.Error.OutputTooLarge => fail .TooLarge
+        _ => fail .Malformed
+    }
+    if raw.len() != want { fail .Malformed }
+    undo_filters(mut raw, row.to_u64(), std.num.max(channels(h.kind, h.depth) * h.depth / 8, 1).to_u64())?
+    let px = Vec.with_capacity<u32>(h.w.to_u64() * h.h.to_u64())
+    for y in 0..h.h.to_u64() {
+        let from = y * (row.to_u64() + 1) + 1
+        let line: [u8] = raw.view_of()[from..from + row.to_u64()]
+        for x in 0..h.w.to_u64() { px.push(read_pixel(h, line, x, palette, clear)?.premultiplied()) }
+    }
+    Image { w: h.w, h: h.h, px }
+}
+
+const IHDR: u32 = 0x4948_4452
+const IDAT: u32 = 0x4944_4154
+const IEND: u32 = 0x4945_4E44
+const PLTE: u32 = 0x504C_5445
+const TRNS: u32 = 0x7452_4E53
+
+/// Undoes each row's filter in place. `row` bytes follow each filter byte, and `step` is the
+/// distance to the same sample of the pixel before.
+priv fn undo_filters(mut raw: Vec<u8>, row: u64, step: u64) fails { PngError } {
+    let stride = row + 1
+    for y in 0..raw.len() / stride {
+        let start = y * stride
+        let filter = raw[start]
+        if filter > 4 { fail .Malformed }
+        for x in 0..row {
+            let i = start + 1 + x
+            let left: u32 = if x >= step { raw[i - step].to_u32() } else { 0 }
+            let up: u32 = if y > 0 { raw[i - stride].to_u32() } else { 0 }
+            let corner: u32 = if y > 0 && x >= step { raw[i - stride - step].to_u32() } else { 0 }
+            let guess = match filter { 0 => 0u32, 1 => left, 2 => up, 3 => (left + up) / 2, _ => paeth(left, up, corner) }
+            raw[i] = ((raw[i].to_u32() + guess) & 0xFF).to_u8()
+        }
+    }
+}
+
+priv fn paeth(a: u32, b: u32, c: u32) -> u32 {
+    let p = a.to_i32() + b.to_i32() - c.to_i32()
+    let pa = (p - a.to_i32()).abs()
+    let pb = (p - b.to_i32()).abs()
+    let pc = (p - c.to_i32()).abs()
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+/// Sample `i` of a row, as stored: up to 16 bits.
+@inline
+priv fn sample(line: [u8], i: u64, depth: u32) -> u32 {
+    if depth == 8 { return line[i].to_u32() }
+    if depth == 16 { return (line[i * 2].to_u32() << 8) | line[i * 2 + 1].to_u32() }
+    let bit = i * depth.to_u64()
+    let shift = 8 - depth - (bit % 8).to_u32()
+    (line[bit / 8].to_u32() >> shift) & ((1u32 << depth) - 1)
+}
+
+/// A stored sample as 0 to 255.
+@inline
+priv fn to_byte(v: u32, depth: u32) -> u32 { if depth == 16 { v >> 8 } else { v * 255 / ((1u32 << depth) - 1) } }
+
+priv fn read_pixel(h: Header, line: [u8], x: u64, palette: Vec<u8>, clear: Vec<u8>) -> Color fails { PngError } {
+    let n = channels(h.kind, h.depth).to_u64()
+    let first = sample(line, x * n, h.depth)
+    if h.kind == 3 {
+        let i = first.to_u64()
+        if i * 3 + 2 >= palette.len() { fail .Malformed }
+        let a: u32 = if i < clear.len() { clear[i].to_u32() } else { 255 }
+        return pack(a, palette[i * 3].to_u32(), palette[i * 3 + 1].to_u32(), palette[i * 3 + 2].to_u32())
+    }
+    let g = to_byte(first, h.depth)
+    if h.kind == 0 || h.kind == 4 {
+        let a = if h.kind == 4 { to_byte(sample(line, x * n + 1, h.depth), h.depth) } else if is_clear(clear, [first]) { 0 } else { 255 }
+        return pack(a, g, g, g)
+    }
+    let second = sample(line, x * n + 1, h.depth)
+    let third = sample(line, x * n + 2, h.depth)
+    let a = if h.kind == 6 { to_byte(sample(line, x * n + 3, h.depth), h.depth) } else if is_clear(clear, [first, second, third]) { 0 } else { 255 }
+    pack(a, g, to_byte(second, h.depth), to_byte(third, h.depth))
+}
+
+/// Whether the pixel is the one colour that a `tRNS` chunk of 16-bit samples makes transparent.
+priv fn is_clear(clear: Vec<u8>, samples: [u32]) -> bool {
+    if clear.len() != samples.len() * 2 { return false }
+    for i in 0..samples.len() { if std.bytes.load_u16_be(clear, i * 2).to_u32() != samples[i] { return false } }
+    true
+}
+
+@inline
+priv fn pack(a: u32, r: u32, g: u32, b: u32) -> Color { Color { argb: (a << 24) | (r << 16) | (g << 8) | b } }
+
+/// The picture at another size, each pixel the average of the area it covers.
+pub fn Image.scaled(m: Image, w: u32, h: u32) -> Image requires w > 0 && h > 0 && m.w > 0 && m.h > 0 {
+    if w == m.w && h == m.h { return Image { w, h, px: m.px.clone() } }
+    let px = Vec.with_capacity<u32>(w.to_u64() * h.to_u64())
+    let kx = m.w.to_f32() / w.to_f32()
+    let ky = m.h.to_f32() / h.to_f32()
+    for y in 0..h {
+        for x in 0..w { px.push(m.average(x.to_f32() * kx, y.to_f32() * ky, (x + 1).to_f32() * kx, (y + 1).to_f32() * ky)) }
+    }
+    Image { w, h, px }
+}
+
+fn Image.average(m: Image, x0: f32, y0: f32, x1: f32, y1: f32) -> u32 {
+    let sums: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let total: f32 = 0.0
+    for y in std.f32.floor(y0).to_u32()..std.num.min(std.f32.ceil(y1).to_u32(), m.h) {
+        let tall = std.f32.min(y1, (y + 1).to_f32()) - std.f32.max(y0, y.to_f32())
+        for x in std.f32.floor(x0).to_u32()..std.num.min(std.f32.ceil(x1).to_u32(), m.w) {
+            let share = tall * (std.f32.min(x1, (x + 1).to_f32()) - std.f32.max(x0, x.to_f32()))
+            if share <= 0.0 { continue }
+            let p = m.px[y.to_u64() * m.w.to_u64() + x.to_u64()]
+            for k in 0u32..4 { sums[k.to_u64()] += share * ((p >> (k * 8)) & 0xFF).to_f32() }
+            total += share
+        }
+    }
+    if total <= 0.0 { return 0 }
+    let out: u32 = 0
+    for k in 0u32..4 { out = out | (std.num.min((sums[k.to_u64()] / total + 0.5).to_u32(), 255) << (k * 8)) }
+    out
+}

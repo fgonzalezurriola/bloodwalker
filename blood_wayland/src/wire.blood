@@ -1,0 +1,449 @@
+namespace blood_wayland
+
+/// The interfaces this client speaks.
+@derive(Copy, Eq, Show)
+pub enum Iface {
+    Display, Registry, Callback, Compositor, Shm, ShmPool, Buffer, Surface, LayerShell, LayerSurface
+    Seat, Keyboard, Pointer, Output, FractionalManager, FractionalScale, Viewporter, Viewport
+    Presentation, PresentationFeedback
+}
+
+/// Why a connection is over. Every one of them ends it: the stream cannot be trusted afterwards.
+pub enum WireError {
+    /// The compositor closed the connection, or it was closed here.
+    Closed
+    Os { code: i32 }
+    /// The compositor reported an error of ours.
+    Protocol { object: u32, code: u32, message: str }
+    /// A message with an impossible size or arguments that do not fill it.
+    BadFrame { object: u32, opcode: u32 }
+    UnknownObject { object: u32 }
+    /// An event its interface does not have at the version we bound.
+    UnknownEvent { iface: Iface, opcode: u32 }
+    /// An event came without the descriptor it carries.
+    MissingFd { iface: Iface }
+    /// Descriptors were lost on the way, or came in a form we do not know.
+    BadControl
+    /// An id was released that is not ours to reuse.
+    BadId { id: u32 }
+    TooManyObjects
+    /// The compositor has stopped reading.
+    Backlogged
+    /// We tried to use an object that is gone, of another kind or too old.
+    Misuse { object: u32, opcode: u32 }
+    /// The compositor lacks something this client cannot do without.
+    MissingGlobal { iface: Iface }
+}
+
+pub fn WireError.message(e: WireError) -> str {
+    match e {
+        .Closed => "the compositor closed the connection"
+        .Os { code } => "wayland: ${std.os.Errno { code }.message()}"
+        .Protocol { object, code, message } => "the compositor refused object $object with error $code: $message"
+        .BadFrame { object, opcode } => "malformed event $opcode for object $object"
+        .UnknownObject { object } => "event for unknown object $object"
+        .UnknownEvent { iface, opcode } => "unknown event $opcode for ${std.text.show(iface)}"
+        .MissingFd { iface } => "an event for ${std.text.show(iface)} came without its descriptor"
+        .BadControl => "descriptors from the compositor were lost"
+        .BadId { id } => "the compositor released id $id, which was not free"
+        .TooManyObjects => "too many wayland objects"
+        .Backlogged => "the compositor stopped reading"
+        .Misuse { object, opcode } => "request $opcode does not apply to object $object"
+        .MissingGlobal { iface } => "the compositor has no ${global_name(iface)}"
+    }
+}
+
+/// The version an event appeared in, and its arguments as libwayland writes them: `u` uint, `i` int,
+/// `f` fixed, `o` object, `s` string, `a` array, `h` descriptor. Every event of every interface
+/// here is listed, whether or not anyone reads it, because skipping one takes knowing its shape.
+priv fn event_shape(iface: Iface, op: u32) -> Option<(u32, str)> {
+    match iface {
+        .Display => match op { 0 => .Some((1, "ous")), 1 => .Some((1, "u")), _ => .None }
+        .Registry => match op { 0 => .Some((1, "usu")), 1 => .Some((1, "u")), _ => .None }
+        .Callback => match op { 0 => .Some((1, "u")), _ => .None }
+        .Shm => match op { 0 => .Some((1, "u")), _ => .None }
+        .Buffer => match op { 0 => .Some((1, "")), _ => .None }
+        .Surface => match op { 0 | 1 => .Some((1, "o")), 2 => .Some((6, "i")), 3 => .Some((6, "u")), _ => .None }
+        .LayerSurface => match op { 0 => .Some((1, "uuu")), 1 => .Some((1, "")), _ => .None }
+        .Seat => match op { 0 => .Some((1, "u")), 1 => .Some((2, "s")), _ => .None }
+        .Keyboard => match op {
+            0 => .Some((1, "uhu"))
+            1 => .Some((1, "uoa"))
+            2 => .Some((1, "uo"))
+            3 => .Some((1, "uuuu"))
+            4 => .Some((1, "uuuuu"))
+            5 => .Some((4, "ii"))
+            _ => .None
+        }
+        .Pointer => match op {
+            0 => .Some((1, "uoff"))
+            1 => .Some((1, "uo"))
+            2 => .Some((1, "uff"))
+            3 => .Some((1, "uuuu"))
+            4 => .Some((1, "uuf"))
+            5 => .Some((5, ""))
+            6 => .Some((5, "u"))
+            7 => .Some((5, "uu"))
+            8 => .Some((5, "ui"))
+            9 => .Some((8, "ui"))
+            10 => .Some((9, "uu"))
+            _ => .None
+        }
+        .Output => match op {
+            0 => .Some((1, "iiiiissi"))
+            1 => .Some((1, "uiii"))
+            2 => .Some((2, ""))
+            3 => .Some((2, "i"))
+            4 | 5 => .Some((4, "s"))
+            _ => .None
+        }
+        .FractionalScale => match op { 0 => .Some((1, "u")), _ => .None }
+        .Presentation => match op { 0 => .Some((1, "u")), _ => .None }
+        .PresentationFeedback => match op { 0 => .Some((1, "o")), 1 => .Some((1, "uuuuuuu")), 2 => .Some((1, "")), _ => .None }
+        .Compositor | .ShmPool | .LayerShell | .FractionalManager | .Viewporter | .Viewport => .None
+    }
+}
+
+/// The arguments of event `op`, or `.None` when `iface` has no such event at `version`.
+pub fn event_signature(iface: Iface, version: u32, op: u32) -> Option<str> {
+    let .Some(shape) = event_shape(iface, op) else { return .None }
+    if shape.0 > version { .None } else { .Some(shape.1.clone()) }
+}
+
+/// How many descriptors an event with these arguments brings.
+pub fn fd_count(signature: str) -> u64 {
+    let n: u64 = 0
+    for c in signature.chars() { if c == 'h' { n += 1 } }
+    n
+}
+
+/// Whether `body` is exactly the arguments `signature` names: strings end in their only NUL, and
+/// strings and arrays are padded to four bytes.
+pub fn fits_signature(signature: str, body: [u8]) -> bool {
+    let r = std.bytes.Reader.new(body)
+    for c in signature.chars() {
+        if c == 'h' { continue }
+        let .Some(n) = r.u32_le() else { return false }
+        if c != 's' && c != 'a' { continue }
+        let len = n.to_u64()
+        let .Some(content) = r.take(len) else { return false }
+        if c == 's' && (len == 0 || std.bytes.find_byte(content, 0, len, 0) != len - 1) { return false }
+        if r.skip((4 - len % 4) % 4) is .None { return false }
+    }
+    r.remaining() == 0
+}
+
+pub const FIRST_CLIENT_ID: u32 = 2
+pub const LAST_CLIENT_ID: u32 = 0xFEFF_FFFF
+pub const DISPLAY_ID: u32 = 1
+/// Far more than this client ever holds, so that a leak fails here and not in the compositor.
+const MAX_OBJECTS: u64 = 4096
+
+@derive(Copy, Eq, Show)
+pub enum ObjectState {
+    Alive
+    /// Destroyed here; the id waits for the compositor to let go of it too.
+    DestroyedPendingDelete
+    /// Free to be used again.
+    Vacant
+}
+
+@derive(Copy, Eq, Show)
+pub struct Object {
+    pub iface: Iface
+    pub version: u32
+    pub state: ObjectState
+    /// How many objects had this id before.
+    pub generation: u32
+}
+
+/// Every id either side may name. Ours are dense from 2; the compositor's start at 0xff000000 and
+/// are kept in a map, so that one of them never sizes an array.
+pub struct ObjectTable {
+    /// Ids 1, 2, 3 and so on.
+    priv ours: Vec<Object>
+    priv vacant: Vec<u32>
+    priv theirs: Map<u32, Object>
+}
+
+pub fn ObjectTable.new() -> ObjectTable {
+    let display = Object { iface: .Display, version: 1, state: .Alive, generation: 0 }
+    ObjectTable { ours: [display], vacant: [], theirs: Map.new() }
+}
+
+/// Takes an unused id, preferring one the compositor has given back.
+pub fn ObjectTable.allocate(mut t: ObjectTable, iface: Iface, version: u32) -> u32 fails { WireError } {
+    if t.vacant.try_pop() is .Some(id) {
+        let i = id.to_u64() - 1
+        t.ours[i] = Object { iface, version, state: .Alive, generation: t.ours[i].generation.saturating_add(1) }
+        return id
+    }
+    let id = t.ours.len() + 1
+    if t.ours.len() >= MAX_OBJECTS || id > LAST_CLIENT_ID.to_u64() { fail .TooManyObjects }
+    t.ours.push(Object { iface, version, state: .Alive, generation: 0 })
+    id.to_u32()
+}
+
+/// Records an object the compositor made. Its ids are the compositor's to reuse, and only once
+/// they are free.
+pub fn ObjectTable.adopt(mut t: ObjectTable, id: u32, iface: Iface, version: u32) fails { WireError } {
+    if id <= LAST_CLIENT_ID { fail .BadId { id } }
+    let generation: u32 = 0
+    if t.theirs.lookup(id) is .Some(old) {
+        if old.state == .Alive { fail .BadId { id } }
+        generation = old.generation.saturating_add(1)
+    } else if t.theirs.len() >= MAX_OBJECTS { fail .TooManyObjects }
+    t.theirs.insert(id, Object { iface, version, state: .Alive, generation })
+}
+
+/// What `id` names, alive or destroyed. `.None` when it is unused.
+pub fn ObjectTable.find(t: ObjectTable, id: u32) -> Option<Object> {
+    if id > LAST_CLIENT_ID { return t.theirs.lookup(id) }
+    if id == 0 || id.to_u64() > t.ours.len() { return .None }
+    let o = t.ours[id.to_u64() - 1]
+    if o.state == .Vacant { .None } else { .Some(o) }
+}
+
+pub fn ObjectTable.is_alive(t: ObjectTable, id: u32) -> bool { t.find(id) is .Some(o) && o.state == .Alive }
+
+/// Marks `id` destroyed. An id of the compositor's is free at once, since only it can reuse it.
+pub fn ObjectTable.retire(mut t: ObjectTable, id: u32) fails { WireError } {
+    let .Some(o) = t.find(id) else { fail .BadId { id } }
+    if o.state != .Alive || id == DISPLAY_ID { fail .BadId { id } }
+    let gone = Object { state: .DestroyedPendingDelete, ..o }
+    if id > LAST_CLIENT_ID { t.theirs.insert(id, gone) } else { t.ours[id.to_u64() - 1] = gone }
+}
+
+/// Answers `wl_display.delete_id`: the id may be used again. Only an object destroyed here can be
+/// deleted, or one that never has a request to destroy it, which ends when its surface does.
+pub fn ObjectTable.release(mut t: ObjectTable, id: u32) fails { WireError } {
+    if id < FIRST_CLIENT_ID || id > LAST_CLIENT_ID { fail .BadId { id } }
+    let .Some(o) = t.find(id) else { fail .BadId { id } }
+    if o.state == .Alive && !(o.iface is .Callback | .PresentationFeedback) { fail .BadId { id } }
+    t.ours[id.to_u64() - 1] = Object { state: .Vacant, ..o }
+    t.vacant.push(id)
+}
+
+const HEADER: u64 = 8
+const MAX_FRAME: u64 = 65532
+/// Bytes read ahead of what has been parsed. Two of the largest messages.
+const MAX_RX: u64 = 131072
+const MAX_QUEUED_FDS: u64 = 64
+const MAX_TX: u64 = 1048576
+const RECV_CHUNK: u64 = 16384
+
+/// One event, checked against its interface. `fd` belongs to whoever took the frame.
+@derive(Copy)
+pub struct Frame {
+    pub object: u32
+    pub iface: Iface
+    pub opcode: u32
+    pub fd: Option<i32>
+    /// False for an object destroyed here before the compositor knew.
+    pub alive: bool
+    priv from: u64
+    priv to: u64
+}
+
+/// A descriptor to go out with byte `at` of everything ever queued.
+@derive(Copy)
+struct PendingFd { at: u64, fd: i32 }
+
+/// One end of a Wayland connection. It never waits: bytes and descriptors queue in both directions.
+/// After any `WireError` everything it held is closed and every call fails `.Closed`. Give it back
+/// with `close` all the same.
+pub linear struct Conn {
+    /// -1 once the connection is over.
+    priv fd: i32
+    pub objects: ObjectTable
+    priv rx: std.bytes.Bytes
+    priv rx_at: u64
+    priv rx_fds: std.VecDeque<i32>
+    /// The compositor will send nothing more.
+    priv ended: bool
+    priv tx: std.bytes.Bytes
+    priv tx_at: u64
+    /// Bytes sent and dropped from the front of `tx`.
+    priv tx_base: u64
+    priv tx_fds: std.VecDeque<PendingFd>
+    priv scratch: Vec<i32>
+}
+
+/// Takes over the connected, non-blocking socket `fd`.
+pub fn Conn.from_fd(fd: i32) -> Conn {
+    Conn {
+        fd, objects: ObjectTable.new()
+        rx: std.bytes.Bytes.new(), rx_at: 0, rx_fds: std.VecDeque.new(), ended: false
+        tx: std.bytes.Bytes.new(), tx_at: 0, tx_base: 0, tx_fds: std.VecDeque.new()
+        scratch: Vec.filled(blood_sys.MAX_RECV_FDS, -1)
+    }
+}
+
+/// The descriptor to poll, or -1 once the connection is over.
+pub fn Conn.fd(c: Conn) -> i32 { c.fd }
+
+pub fn Conn.is_open(c: Conn) -> bool { c.fd >= 0 }
+
+/// Whether requests are waiting for room in the socket.
+pub fn Conn.wants_write(c: Conn) -> bool { c.fd >= 0 && c.tx_at < c.tx.len() }
+
+/// Closes the socket and every descriptor still queued in either direction.
+pub fn Conn.shut_down(mut c: Conn) needs { blood_sys.WlOs } {
+    if c.fd >= 0 { blood_sys.close_fd(c.fd) }
+    c.fd = -1
+    while c.rx_fds.pop_front() is .Some(fd) { blood_sys.close_fd(fd) }
+    while c.tx_fds.pop_front() is .Some(p) { blood_sys.close_fd(p.fd) }
+    c.rx.clear()
+    c.rx_at = 0
+    c.tx_at = c.tx.len()
+    c.drop_sent()
+}
+
+pub fn Conn.close(move c: Conn) needs { blood_sys.WlOs } {
+    c.shut_down()
+    let Conn { .. } = move c
+}
+
+/// Reads what the socket holds, up to the limits of the queues.
+pub fn Conn.receive(mut c: Conn) needs { blood_sys.WlOs } fails { WireError } {
+    if c.fd < 0 { fail .Closed }
+    if c.rx_at > 0 { c.rx.consume(c.rx_at); c.rx_at = 0 }
+    while !c.ended && c.rx.len() < MAX_RX {
+        let from = c.rx.len()
+        c.rx.resize(from + std.num.min(RECV_CHUNK, MAX_RX - from), 0)
+        let room = std.num.min(MAX_QUEUED_FDS - c.rx_fds.len(), blood_sys.MAX_RECV_FDS)
+        let got = try {
+            let end = c.rx.len()
+            let bytes: [u8] = c.rx.slice_mut(from, end)
+            let fds: [i32] = c.scratch.slice_mut(0, room)
+            blood_sys.recv_fds(c.fd, mut bytes, mut fds)?
+        } catch {
+            std.os.Errno { code } => {
+                c.rx.truncate(from)
+                if code == std.os.EAGAIN { return }
+                // The peer is gone, but what it said before may still be in the queue.
+                if code == std.os.ECONNRESET { c.ended = true; return }
+                c.shut_down()
+                if code == blood_sys.CONTROL_TRUNCATED || code == blood_sys.BAD_CONTROL { fail .BadControl }
+                fail .Os { code }
+            }
+        }
+        c.rx.truncate(from + got.bytes)
+        for i in 0..got.fds { c.rx_fds.push_back(c.scratch[i]) }
+        if got.bytes == 0 { c.ended = true }
+    }
+}
+
+/// The next whole event, or `.None` until more arrives. Fails `.Closed` once the compositor has
+/// gone and everything it sent has been taken.
+pub fn Conn.next_frame(mut c: Conn) -> Option<Frame> needs { blood_sys.WlOs } fails { WireError } {
+    if c.fd < 0 { fail .Closed }
+    let read = c.parse_frame() catch { e => { c.shut_down(); fail e } }
+    if read is .None && c.ended { c.shut_down(); fail .Closed }
+    read
+}
+
+fn Conn.parse_frame(mut c: Conn) -> Option<Frame> needs { blood_sys.WlOs } fails { WireError } {
+    let have = c.rx.len() - c.rx_at
+    if have < HEADER { return .None }
+    let object = std.bytes.load_u32_le(c.rx, c.rx_at)
+    let word = std.bytes.load_u32_le(c.rx, c.rx_at + 4)
+    let opcode = word & 0xFFFF
+    let size = (word >> 16).to_u64()
+    if size < HEADER || size > MAX_FRAME || size % 4 != 0 { fail .BadFrame { object, opcode } }
+    let .Some(o) = c.objects.find(object) else { fail .UnknownObject { object } }
+    let .Some(signature) = event_signature(o.iface, o.version, opcode) else { fail .UnknownEvent { iface: o.iface, opcode } }
+    if have < size { return .None }
+    let from = c.rx_at + HEADER
+    let to = c.rx_at + size
+    if !fits_signature(signature, c.rx.view_range(from, to)) { fail .BadFrame { object, opcode } }
+    let fd: Option<i32> = .None
+    // No event here brings more than one.
+    for _ in 0..fd_count(signature) {
+        let .Some(next) = c.rx_fds.pop_front() else { fail .MissingFd { iface: o.iface } }
+        fd = .Some(next)
+    }
+    c.rx_at = to
+    .Some(Frame { object, iface: o.iface, opcode, fd, alive: o.state == .Alive, from, to })
+}
+
+/// A frame's arguments, valid until the next `receive`.
+pub fn Conn.body(c: Conn, f: Frame) -> [u8] { c.rx.view_range(f.from, f.to) }
+
+/// Queues a request with its arguments already in wire form. `id` must be alive, of `iface`, and
+/// bound at `since` or later. `fd` is taken over, and closed here if this fails.
+pub fn Conn.send_raw(mut c: Conn, id: u32, iface: Iface, since: u32, op: u32, body: [u8], fd: Option<i32>) needs { blood_sys.WlOs } fails { WireError } {
+    let why = c.refusal(id, iface, since, op, body.len())
+    if why is .Some(_) {
+        if fd is .Some(f) { blood_sys.close_fd(f) }
+        c.shut_down()
+        let .Some(e) = move why else { fail .Closed }
+        fail e
+    }
+    if fd is .Some(f) { c.tx_fds.push_back(PendingFd { at: c.tx_base + c.tx.len(), fd: f }) }
+    c.tx.push_u32_le(id)
+    c.tx.push_u32_le(((HEADER + body.len()).to_u32() << 16) | op)
+    c.tx.push_bytes(body)
+}
+
+fn Conn.refusal(c: Conn, id: u32, iface: Iface, since: u32, op: u32, len: u64) -> Option<WireError> {
+    if c.fd < 0 { return .Some(.Closed) }
+    if op > 0xFFFF || len % 4 != 0 || HEADER + len > MAX_FRAME { return .Some(.Misuse { object: id, opcode: op }) }
+    if c.tx.len() - c.tx_at + HEADER + len > MAX_TX { return .Some(.Backlogged) }
+    let .Some(o) = c.objects.find(id) else { return .Some(.Misuse { object: id, opcode: op }) }
+    if o.state != .Alive || o.iface != iface || o.version < since { return .Some(.Misuse { object: id, opcode: op }) }
+    .None
+}
+
+/// Queues a request whose arguments are all single words.
+pub fn Conn.send(mut c: Conn, id: u32, iface: Iface, since: u32, op: u32, args: [u32]) needs { blood_sys.WlOs } fails { WireError } {
+    let body = std.bytes.Bytes.with_capacity(args.len() * 4)
+    for word in args { body.push_u32_le(word) }
+    c.send_raw(id, iface, since, op, body, .None)?
+}
+
+/// Writes what the socket takes, without waiting. What is left waits for the next call. Each
+/// descriptor goes once, with the first byte of its request.
+pub fn Conn.flush(mut c: Conn) needs { blood_sys.WlOs } fails { WireError } {
+    if c.fd < 0 { fail .Closed }
+    while c.tx_at < c.tx.len() {
+        let to = c.tx.len()
+        let pass: Option<i32> = .None
+        if c.tx_fds.front() is .Some(p) {
+            if p.at == c.tx_base + c.tx_at { pass = .Some(p.fd) } else { to = p.at - c.tx_base }
+        }
+        if pass is .Some(_) && c.tx_fds.get(1) is .Some(next) { to = next.at - c.tx_base }
+        let sent = blood_sys.send_fd(c.fd, c.tx.view_range(c.tx_at, to), pass) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                if code == std.os.EAGAIN { c.drop_sent(); return }
+                if code == std.os.EPIPE || code == std.os.ECONNRESET {
+                    // Often there is an error event to read, which says more than this does.
+                    c.drop_output()
+                    return
+                }
+                c.shut_down()
+                fail .Os { code }
+            }
+        }
+        if sent == 0 { return }
+        if pass is .Some(fd) {
+            blood_sys.close_fd(fd)
+            let _ = c.tx_fds.pop_front()
+        }
+        c.tx_at += sent
+    }
+    c.drop_sent()
+}
+
+fn Conn.drop_sent(mut c: Conn) {
+    c.tx.consume(c.tx_at)
+    c.tx_base += c.tx_at
+    c.tx_at = 0
+}
+
+fn Conn.drop_output(mut c: Conn) needs { blood_sys.WlOs } {
+    while c.tx_fds.pop_front() is .Some(p) { blood_sys.close_fd(p.fd) }
+    c.tx_at = c.tx.len()
+    c.drop_sent()
+}

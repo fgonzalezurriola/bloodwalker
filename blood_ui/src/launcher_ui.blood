@@ -1,0 +1,316 @@
+namespace blood_ui
+
+/// One result, ready to be shown.
+pub struct RowView {
+    pub title: str
+    pub subtitle: str = ""
+    /// The parts of the title that matched.
+    pub spans: Vec<Span> = []
+    pub icon: Icon
+    /// The provider's name, at the right.
+    pub tag: str = ""
+}
+
+/// Everything the launcher shows at one moment.
+pub struct LauncherView {
+    pub query: str = ""
+    /// The results that may be visible: `rows[0]` is the one at `first`.
+    pub rows: Vec<RowView> = []
+    /// How many results come before `rows`.
+    pub first: u64 = 0
+    /// How many results there are in all.
+    pub total: u64 = 0
+    /// The chosen result, counted like `first`.
+    pub selected: u64 = 0
+    pub hovered: Option<u64> = .None
+    /// What went wrong, shown in place of the hints. Empty when nothing did.
+    pub problem: str = ""
+}
+
+pub const PLACEHOLDER: str = "Search apps, T3 threads, windows..."
+pub const NO_RESULTS: str = "No results"
+/// Results that a function key opens.
+pub const QUICK_KEYS: u64 = 4
+
+const SEARCH_H: u32 = 58
+const FOOTER_H: u32 = 38
+const ROW_H: u32 = 52
+const LIST_PAD: u32 = 8
+/// A window shorter than this shows no hints, to leave room for results.
+const FOOTER_FROM: u32 = 200
+const RADIUS: u32 = 14
+
+/// Where things are, in pixels of the canvas. The parts never overlap and never leave it, whatever
+/// size the compositor chose; the least important ones go first when there is no room.
+@derive(Eq, Show)
+pub struct Layout {
+    pub card: Rect
+    pub search: Rect
+    pub list: Rect
+    pub footer: Rect
+    pub row_h: i32
+    /// How many whole rows fit.
+    pub visible: u64
+    pub scale_120: u32
+}
+
+/// `logical` pixels on the canvas, rounded.
+priv fn dots(logical: u32, scale_120: u32) -> i32 { ((logical.to_u64() * scale_120.to_u64() + 60) / 120).to_i32() }
+
+pub fn Layout.compute(logical_w: u32, logical_h: u32, scale_120: u32) -> Layout {
+    let w = dots(logical_w, scale_120)
+    let h = dots(logical_h, scale_120)
+    let card = Rect.sized(0, 0, w, h)
+    let search_h = std.num.min(dots(SEARCH_H, scale_120), h)
+    let footer_h = if logical_h >= FOOTER_FROM { dots(FOOTER_H, scale_120) } else { 0 }
+    let row_h = std.num.max(dots(ROW_H, scale_120), 1)
+    let room = h - search_h - footer_h
+    let pad = dots(LIST_PAD, scale_120)
+    let visible = std.num.max(room - 2 * pad, 0) / row_h
+    // The rows sit in the middle of what is left, so that the space above and below them is even.
+    let rows_h = visible * row_h
+    let above = search_h + std.num.max(room - rows_h, 0) / 2
+    Layout {
+        card, row_h, visible: visible.to_u64(), scale_120
+        search: Rect.sized(0, 0, w, search_h)
+        list: if visible > 0 { Rect.sized(0, above, w, rows_h) } else { Rect.sized(0, search_h, w, room) }
+        footer: Rect.sized(0, h - footer_h, w, footer_h)
+    }
+}
+
+/// Which visible row, from 0, is at a point in logical pixels.
+pub fn Layout.row_at(l: Layout, x: f32, y: f32) -> Option<u64> {
+    let scale = l.scale_120.to_f32() / 120.0
+    let px = std.f32.floor(x * scale).to_i32_sat()
+    let py = std.f32.floor(y * scale).to_i32_sat()
+    if !l.list.contains(px, py) { return .None }
+    let row = ((py - l.list.y0) / l.row_h).to_u64()
+    if row < l.visible { .Some(row) } else { .None }
+}
+
+/// Draws the launcher, keeping fonts and pictures between frames. Give it back with `close`.
+pub linear struct Renderer {
+    pub canvas: Canvas
+    pub fonts: Fonts
+    pub icons: IconCache
+}
+
+/// Opens the user's fonts. Pictures come from under `data_dirs`, best first.
+pub fn Renderer.open(data_dirs: Vec<str>) -> Renderer needs { blood_sys.Font } fails { blood_sys.FontError } {
+    Renderer { canvas: Canvas.new(0, 0), fonts: Fonts.open()?, icons: IconCache.new(data_dirs) }
+}
+
+pub fn Renderer.close(move r: Renderer) needs { blood_sys.Font } {
+    let Renderer { fonts, .. } = move r
+    fonts.close()
+}
+
+/// Draws `view` over the whole canvas, sized for `logical_w * logical_h` at `scale_120`. Neither side
+/// may pass `MAX_SIDE` pixels.
+pub fn Renderer.draw(mut r: Renderer, view: LauncherView, logical_w: u32, logical_h: u32, scale_120: u32) -> Layout needs { blood_sys.Font, std.sys.Fs } {
+    let l = Layout.compute(logical_w, logical_h, scale_120)
+    r.canvas.resize(l.card.x1.to_u32(), l.card.y1.to_u32())
+    r.canvas.clear()
+    r.draw_card(l)
+    r.draw_search(l, view)
+    if view.rows.len() == 0 { r.draw_empty(l) } else { r.draw_rows(l, view) }
+    if !l.footer.is_empty() { r.draw_footer(l, view) }
+    // Over everything, so that no row covers the edge.
+    r.canvas.stroke_rounded(l.card.rounded(dots(RADIUS, scale_120).to_f32()), hairline(l), rgb(OUTLINE))
+    l
+}
+
+/// The width of a thin line: whole pixels, so that it stays sharp.
+priv fn hairline(l: Layout) -> f32 { std.num.max(dots(1, l.scale_120), 1).to_f32() }
+
+priv fn text_style(face: blood_sys.FontStyle, logical: u32, l: Layout) -> TextStyle {
+    TextStyle { face, size: std.num.clamp((logical * l.scale_120 * 64 / 120).to_i32(), 64, 32768) }
+}
+
+/// The baseline that puts capitals in the middle of `y`.
+fn Renderer.baseline(mut r: Renderer, y: i32, style: TextStyle) -> i32 needs { blood_sys.Font } { y + (r.fonts.line(style).cap_height + 64) / 128 }
+
+fn Renderer.draw_card(mut r: Renderer, l: Layout) { r.canvas.fill_rounded(l.card.rounded(dots(RADIUS, l.scale_120).to_f32()), rgb(SURFACE)) }
+
+/// A line across the card at `y`.
+fn Renderer.draw_divider(mut r: Renderer, l: Layout, y: i32, color: Color) {
+    r.canvas.fill_rect(Rect.sized(l.card.x0, y, l.card.w(), hairline(l).to_i32()), color)
+}
+
+/// Draws `text` in a pill that ends at `right` and is centred on `y`, and returns where it starts.
+fn Renderer.draw_pill(mut r: Renderer, l: Layout, right: i32, y: i32, text: str, style: TextStyle, ink: Color, fill: Color) -> i32 needs { blood_sys.Font } {
+    let wide = r.fonts.measure(text, style) + 2 * dots(8, l.scale_120)
+    let tall = dots(20, l.scale_120)
+    let at = Rect.sized(right - wide, y - tall / 2, wide, tall)
+    r.canvas.fill_rounded(at.rounded(dots(6, l.scale_120).to_f32()), fill)
+    let base = r.baseline(y, style)
+    r.fonts.draw(mut r.canvas, at.x0 + dots(8, l.scale_120), base, text, [], Look.plain(style, ink), wide)
+    at.x0
+}
+
+fn Renderer.draw_search(mut r: Renderer, l: Layout, view: LauncherView) needs { blood_sys.Font } {
+    let s = l.scale_120
+    let old = r.canvas.clip_to(l.search)
+    let mid = l.search.y0 + l.search.h() / 2
+    let glass = dots(20, s)
+    draw_search_icon(mut r.canvas, Rect.sized(dots(20, s), mid - glass / 2, glass, glass), rgb(PRIMARY))
+    let right = l.search.x1 - dots(18, s)
+    if l.search.w() > dots(260, s) {
+        right = r.draw_pill(l, right, mid, "${view.total}", text_style(.Regular, 12, l), rgb(ON_SURFACE_VARIANT), rgb(SURFACE_VARIANT)) - dots(12, s)
+    }
+    let left = dots(54, s)
+    let room = right - left - dots(4, s)
+    let style = text_style(.Regular, 18, l)
+    let base = r.baseline(mid, style)
+    let caret = left
+    if view.query.len() == 0 {
+        r.fonts.draw(mut r.canvas, left + dots(5, s), base, PLACEHOLDER, [], Look.plain(style, rgb(OUTLINE)), room)
+    } else {
+        // The end of a long query is what is being typed, so the start gives way.
+        let shown = tail_that_fits(mut r.fonts, view.query, style, room)
+        caret += r.fonts.draw(mut r.canvas, left, base, shown, [], Look.plain(style, rgb(ON_SURFACE)), room) + dots(1, s)
+    }
+    if room > 0 {
+        let tall = dots(24, s)
+        r.canvas.fill_rect(Rect.sized(caret, mid - tall / 2, std.num.max(dots(2, s), 1), tall), rgb(PRIMARY))
+    }
+    r.canvas.restore_clip(old)
+    if l.card.y1 > l.search.y1 { r.draw_divider(l, l.search.y1, rgb(OUTLINE).with_alpha(110)) }
+}
+
+/// The longest end of `text` at most `room` pixels wide.
+priv fn tail_that_fits(mut f: Fonts, text: str, style: TextStyle, room: i32) -> str needs { blood_sys.Font } {
+    if f.measure(text, style) <= room { return text.clone() }
+    let from: u64 = 0
+    while from < text.len() {
+        from += std.text.decode_char(text, from).len
+        let rest: view str = text[from..]
+        if f.measure(rest, style) <= room { return rest.to_owned() }
+    }
+    ""
+}
+
+fn Renderer.draw_empty(mut r: Renderer, l: Layout) needs { blood_sys.Font } {
+    let s = l.scale_120
+    let area = l.list
+    if area.h() < dots(24, s) { return }
+    let old = r.canvas.clip_to(area)
+    let style = text_style(.Regular, 15, l)
+    let mid = area.y0 + area.h() / 2
+    if area.h() >= dots(120, s) {
+        let side = dots(34, s)
+        draw_search_icon(mut r.canvas, Rect.sized((area.w() - side) / 2, mid - side - dots(6, s), side, side), rgb(OUTLINE))
+        mid += dots(20, s)
+    }
+    let wide = r.fonts.measure(NO_RESULTS, style)
+    let base = r.baseline(mid, style)
+    r.fonts.draw(mut r.canvas, std.num.max((area.w() - wide) / 2, 0), base, NO_RESULTS, [], Look.plain(style, rgb(ON_SURFACE_VARIANT)), area.w())
+    r.canvas.restore_clip(old)
+}
+
+fn Renderer.draw_rows(mut r: Renderer, l: Layout, view: LauncherView) needs { blood_sys.Font, std.sys.Fs } {
+    let old = r.canvas.clip_to(l.list)
+    let shown = std.num.min(view.rows.len(), l.visible)
+    for i in 0..shown {
+        let at = Rect.sized(l.list.x0, l.list.y0 + i.to_i32() * l.row_h, l.list.w(), l.row_h)
+        let place = view.first + i
+        r.draw_row(l, at, view.rows[i], i, if place == view.selected { .Selected } else if view.hovered == Option.Some(place) { .Hovered } else { .Plain })
+    }
+    r.canvas.restore_clip(old)
+    if view.total > l.visible && l.visible > 0 { r.draw_scrollbar(l, view) }
+}
+
+fn Renderer.draw_scrollbar(mut r: Renderer, l: Layout, view: LauncherView) {
+    let s = l.scale_120
+    let track = l.list.h()
+    let tall = std.num.max((track.to_u64() * l.visible / view.total).to_i32(), dots(20, s))
+    let steps = view.total - l.visible
+    let from = l.list.y0 + ((track - tall).to_u64() * std.num.min(view.first, steps) / steps).to_i32()
+    let wide = std.num.max(dots(3, s), 1)
+    r.canvas.fill_rounded(Rect.sized(l.card.x1 - wide - dots(3, s), from, wide, tall).rounded(wide.to_f32()), rgb(OUTLINE).with_alpha(150))
+}
+
+/// How a row stands out. Being chosen wins over being under the pointer.
+@derive(Copy, Eq)
+enum RowMark { Plain, Hovered, Selected }
+
+fn Renderer.draw_row(mut r: Renderer, l: Layout, at: Rect, row: RowView, slot: u64, mark: RowMark) needs { blood_sys.Font, std.sys.Fs } {
+    let s = l.scale_120
+    let body = Rect { x0: at.x0 + dots(10, s), x1: at.x1 - dots(10, s), y0: at.y0 + dots(1, s), y1: at.y1 - dots(1, s) }
+    let mid = at.y0 + at.h() / 2
+    let shape = body.rounded(dots(9, s).to_f32())
+    if mark == .Selected {
+        r.canvas.fill_rounded(shape, rgb(PRIMARY).with_alpha(30))
+        let tall = dots(26, s)
+        let wide = std.num.max(dots(3, s), 1)
+        r.canvas.fill_rounded(Rect.sized(body.x0, mid - tall / 2, wide, tall).rounded(wide.to_f32()), rgb(PRIMARY))
+    } else if mark == .Hovered { r.canvas.fill_rounded(shape, rgb(SURFACE_VARIANT)) }
+
+    let side = dots(32, s)
+    let spot = Rect.sized(body.x0 + dots(14, s), mid - side / 2, side, side)
+    if spot.x1 < body.x1 { r.draw_icon(spot, row.icon) }
+
+    let left = spot.x1 + dots(14, s)
+    let right = body.x1 - dots(12, s)
+    if at.w() > dots(320, s) {
+        if slot < QUICK_KEYS {
+            right = r.draw_pill(l, right, mid, "F${slot + 1}", text_style(.Bold, 11, l), rgb(SECONDARY), rgb(SECONDARY).with_alpha(36)) - dots(10, s)
+        }
+        if row.tag.len() > 0 {
+            let small = text_style(.Regular, 11, l)
+            let wide = r.fonts.measure(row.tag, small)
+            let base = r.baseline(mid, small)
+            // In one column, whether or not a pill follows.
+            let edge = body.x1 - dots(12, s) - dots(42, s)
+            r.fonts.draw(mut r.canvas, edge - wide, base, row.tag, [], Look.plain(small, rgb(OUTLINE)), wide)
+            right = edge - wide - dots(14, s)
+        }
+    }
+    let room = right - left
+    let big = text_style(.Regular, 15, l)
+    let look = Look { style: big, color: rgb(ON_SURFACE), marked_style: TextStyle { face: .Bold, ..big }, marked_color: rgb(PRIMARY) }
+    let title_mid = if row.subtitle.len() > 0 { mid - dots(9, s) } else { mid }
+    let base = r.baseline(title_mid, big)
+    r.fonts.draw(mut r.canvas, left, base, row.title, merge_spans(row.spans, row.title.len()), look, room)
+    if row.subtitle.len() > 0 {
+        let small = text_style(.Regular, 12, l)
+        let under = r.baseline(mid + dots(11, s), small)
+        let _ = r.fonts.draw(mut r.canvas, left, under, row.subtitle, [], Look.plain(small, rgb(ON_SURFACE_VARIANT)), room)
+    }
+}
+
+fn Renderer.draw_icon(mut r: Renderer, at: Rect, icon: Icon) needs { std.sys.Fs } {
+    let name = match icon { .App { name } | .Window { name } => name.clone(), _ => "" }
+    if r.icons.get(name, at.w().to_u32()) is .Some(image) {
+        let x = at.x0 + (at.w() - image.w.to_i32()) / 2
+        let y = at.y0 + (at.h() - image.h.to_i32()) / 2
+        r.canvas.draw_image(x, y, image.w, image.h, image.px)
+        return
+    }
+    draw_vector_icon(mut r.canvas, at, icon)
+}
+
+const HINTS: [(str, str); 5] = [("⏎", "Open"), ("↑↓", "Navigate"), ("Ctrl+N/P", ""), ("F1-F4", "Quick"), ("Esc", "Close")]
+
+fn Renderer.draw_footer(mut r: Renderer, l: Layout, view: LauncherView) needs { blood_sys.Font } {
+    let s = l.scale_120
+    let old = r.canvas.clip_to(l.footer)
+    r.draw_divider(l, l.footer.y0, rgb(PRIMARY).with_alpha(120))
+    let mid = l.footer.y0 + (l.footer.h() + hairline(l).to_i32()) / 2
+    let small = text_style(.Regular, 12, l)
+    let base = r.baseline(mid, small)
+    let x = dots(20, s)
+    let end = l.footer.x1 - dots(20, s)
+    if view.problem.len() > 0 {
+        r.fonts.draw(mut r.canvas, x, base, view.problem, [], Look.plain(small, rgb(ERROR)), end - x)
+    } else {
+        for hint in HINTS {
+            // A hint that would be cut short is left out, and so are those after it.
+            let gap = if hint.1.len() > 0 { dots(6, s) } else { 0 }
+            if x + r.fonts.measure(hint.0, small) + gap + r.fonts.measure(hint.1, small) > end { break }
+            x += r.fonts.draw(mut r.canvas, x, base, hint.0, [], Look.plain(small, rgb(ON_SURFACE)), end - x) + gap
+            x += r.fonts.draw(mut r.canvas, x, base, hint.1, [], Look.plain(small, rgb(ON_SURFACE_VARIANT)), end - x) + dots(20, s)
+        }
+    }
+    r.canvas.restore_clip(old)
+}

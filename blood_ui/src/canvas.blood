@@ -1,0 +1,257 @@
+namespace blood_ui
+
+/// A colour as 0xAARRGGBB, not premultiplied.
+@derive(Copy, Eq, Show)
+pub struct Color { pub argb: u32 }
+
+/// An opaque colour, as CSS writes `#rrggbb`.
+pub fn rgb(hex: u32) -> Color { Color { argb: 0xFF00_0000 | (hex & 0x00FF_FFFF) } }
+
+/// The colour with `alpha` of 255 instead of its own.
+pub fn Color.with_alpha(c: Color, alpha: u8) -> Color { Color { argb: (c.argb & 0x00FF_FFFF) | (alpha.to_u32() << 24) } }
+
+/// Each channel of the packed pixel times `a` of 255, rounded.
+@inline
+@overflow(wrap)
+priv fn scale_pixel(p: u32, a: u32) -> u32 {
+    let low = (p & 0x00FF_00FF) * a + 0x0080_0080
+    let high = ((p >> 8) & 0x00FF_00FF) * a + 0x0080_0080
+    (((low + ((low >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF) | ((high + ((high >> 8) & 0x00FF_00FF)) & 0xFF00_FF00)
+}
+
+/// A colour ready to blend: its channels already times its alpha.
+pub fn Color.premultiplied(c: Color) -> u32 {
+    let a = c.argb >> 24
+    scale_pixel(c.argb | 0xFF00_0000, a)
+}
+
+/// `over` on top of `under`, both premultiplied.
+@inline
+@overflow(wrap)
+pub fn blend(under: u32, over: u32) -> u32 {
+    let a = over >> 24
+    if a == 255 { return over }
+    over + scale_pixel(under, 255 - a)
+}
+
+/// A rectangle in pixels, half open: `x1` and `y1` are outside.
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x0: i32, pub y0: i32, pub x1: i32, pub y1: i32 }
+
+pub fn Rect.sized(x: i32, y: i32, w: i32, h: i32) -> Rect { Rect { x0: x, y0: y, x1: x + std.num.max(w, 0), y1: y + std.num.max(h, 0) } }
+pub fn Rect.w(r: Rect) -> i32 { std.num.max(r.x1 - r.x0, 0) }
+pub fn Rect.h(r: Rect) -> i32 { std.num.max(r.y1 - r.y0, 0) }
+pub fn Rect.is_empty(r: Rect) -> bool { r.x1 <= r.x0 || r.y1 <= r.y0 }
+pub fn Rect.contains(r: Rect, x: i32, y: i32) -> bool { x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1 }
+
+pub fn Rect.intersect(a: Rect, b: Rect) -> Rect {
+    Rect { x0: std.num.max(a.x0, b.x0), y0: std.num.max(a.y0, b.y0), x1: std.num.min(a.x1, b.x1), y1: std.num.min(a.y1, b.y1) }
+}
+
+/// The rectangle with `by` pixels off every side.
+pub fn Rect.inset(r: Rect, by: i32) -> Rect { Rect { x0: r.x0 + by, y0: r.y0 + by, x1: r.x1 - by, y1: r.y1 - by } }
+
+/// Far more than any screen, and small enough that sizes never overflow.
+pub const MAX_SIDE: u32 = 16384
+
+/// Pixels to draw on: premultiplied ARGB, row by row without padding. Nothing outside the clip
+/// or the canvas is ever written, whatever coordinates a call is given.
+pub struct Canvas {
+    pub w: u32
+    pub h: u32
+    pub px: Vec<u32>
+    priv clip: Rect
+}
+
+pub fn Canvas.new(w: u32, h: u32) -> Canvas requires w <= MAX_SIDE && h <= MAX_SIDE {
+    Canvas { w, h, px: Vec.filled(w.to_u64() * h.to_u64(), 0), clip: Rect.sized(0, 0, w.to_i32(), h.to_i32()) }
+}
+
+/// Takes a new size, keeping its storage. What it showed is lost.
+pub fn Canvas.resize(mut c: Canvas, w: u32, h: u32) requires w <= MAX_SIDE && h <= MAX_SIDE {
+    if w != c.w || h != c.h {
+        c.w = w
+        c.h = h
+        c.px = Vec.filled(w.to_u64() * h.to_u64(), 0)
+    }
+    c.reset_clip()
+}
+
+pub fn Canvas.bounds(c: Canvas) -> Rect { Rect.sized(0, 0, c.w.to_i32(), c.h.to_i32()) }
+
+/// Makes every pixel transparent, inside the clip or not.
+pub fn Canvas.clear(mut c: Canvas) { for p in mut c.px { p = 0 } }
+
+/// Draws only inside `r` from here on, and returns the clip to put back with `restore_clip`.
+pub fn Canvas.clip_to(mut c: Canvas, r: Rect) -> Rect {
+    let old = c.clip
+    c.clip = old.intersect(r)
+    old
+}
+
+pub fn Canvas.restore_clip(mut c: Canvas, r: Rect) { c.clip = r.intersect(c.bounds()) }
+pub fn Canvas.reset_clip(mut c: Canvas) { c.clip = c.bounds() }
+
+/// The pixel at `(x, y)`, or 0 outside the canvas.
+pub fn Canvas.at(c: Canvas, x: i32, y: i32) -> u32 {
+    if c.bounds().contains(x, y) { c.px[y.to_u64() * c.w.to_u64() + x.to_u64()] } else { 0 }
+}
+
+/// Blends an unbroken run of one row. The run must be inside the clip.
+@inline
+fn Canvas.span(mut c: Canvas, y: i32, x0: i32, x1: i32, ink: u32) {
+    if x1 <= x0 { return }
+    let row = y.to_u64() * c.w.to_u64()
+    let cells: [u32] = c.px.slice_mut(row + x0.to_u64(), row + x1.to_u64())
+    if ink >> 24 == 255 { for p in mut cells { p = ink } } else { for p in mut cells { p = blend(p, ink) } }
+}
+
+pub fn Canvas.fill_rect(mut c: Canvas, r: Rect, color: Color) {
+    let at = r.intersect(c.clip)
+    if at.is_empty() { return }
+    let ink = color.premultiplied()
+    for y in at.y0..at.y1 { c.span(y, at.x0, at.x1, ink) }
+}
+
+/// A rounded rectangle in fractional pixels.
+@derive(Copy)
+pub struct Rounded { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub r: f32 }
+
+/// `r` with corners of radius `radius`, no larger than fits.
+pub fn Rect.rounded(r: Rect, radius: f32) -> Rounded {
+    let w = r.w().to_f32()
+    let h = r.h().to_f32()
+    Rounded { x: r.x0.to_f32(), y: r.y0.to_f32(), w, h, r: std.f32.max(std.f32.min(radius, std.f32.min(w, h) / 2.0), 0.0) }
+}
+
+/// How far `(px, py)` is outside the shape; negative inside.
+@inline
+priv fn Rounded.distance(s: Rounded, px: f32, py: f32) -> f32 {
+    let qx = std.f32.abs(px - (s.x + s.w / 2.0)) - s.w / 2.0 + s.r
+    let qy = std.f32.abs(py - (s.y + s.h / 2.0)) - s.h / 2.0 + s.r
+    let ox = std.f32.max(qx, 0.0)
+    let oy = std.f32.max(qy, 0.0)
+    std.f32.sqrt(ox * ox + oy * oy) + std.f32.min(std.f32.max(qx, qy), 0.0) - s.r
+}
+
+/// The share of a pixel, of 255, that a shape `distance` away covers.
+@inline
+priv fn coverage(distance: f32) -> u32 { (std.f32.clamp(0.5 - distance, 0.0, 1.0) * 255.0 + 0.5).to_u32() }
+
+priv fn pixel_box(x0: f32, y0: f32, x1: f32, y1: f32) -> Rect {
+    Rect { x0: std.f32.floor(x0).to_i32_sat(), y0: std.f32.floor(y0).to_i32_sat(), x1: std.f32.ceil(x1).to_i32_sat(), y1: std.f32.ceil(y1).to_i32_sat() }
+}
+
+/// Blends `color` where `distance` says that a shape is, within `area`.
+fn Canvas.shade(mut c: Canvas, area: Rect, color: Color, distance: (f32, f32) -> f32) {
+    let at = area.intersect(c.clip)
+    if at.is_empty() { return }
+    let ink = color.premultiplied()
+    for y in at.y0..at.y1 {
+        let row = y.to_u64() * c.w.to_u64()
+        for x in at.x0..at.x1 {
+            let a = coverage(distance(x.to_f32() + 0.5, y.to_f32() + 0.5))
+            if a == 0 { continue }
+            let i = row + x.to_u64()
+            c.px[i] = blend(c.px[i], scale_pixel(ink, a))
+        }
+    }
+}
+
+/// Fills a rounded rectangle. Only the rows and columns its corners touch are measured.
+pub fn Canvas.fill_rounded(mut c: Canvas, s: Rounded, color: Color) {
+    let all = pixel_box(s.x, s.y, s.x + s.w, s.y + s.h)
+    let core = Rect {
+        x0: std.f32.ceil(s.x + s.r).to_i32_sat(), y0: std.f32.ceil(s.y).to_i32_sat()
+        x1: std.f32.floor(s.x + s.w - s.r).to_i32_sat(), y1: std.f32.floor(s.y + s.h).to_i32_sat()
+    }
+    if core.is_empty() {
+        c.shade(all, color, { (x: f32, y: f32) -> f32 => s.distance(x, y) })
+        return
+    }
+    c.fill_rect(core, color)
+    for part in [
+        Rect { x1: core.x0, ..all }, Rect { x0: core.x1, ..all }
+        Rect { x0: core.x0, x1: core.x1, y0: all.y0, y1: core.y0 }, Rect { x0: core.x0, x1: core.x1, y0: core.y1, y1: all.y1 }
+    ] { c.shade(part, color, { (x: f32, y: f32) -> f32 => s.distance(x, y) }) }
+}
+
+/// Draws a line of width `thick` just inside the edge of a rounded rectangle.
+pub fn Canvas.stroke_rounded(mut c: Canvas, s: Rounded, thick: f32, color: Color) {
+    let all = pixel_box(s.x, s.y, s.x + s.w, s.y + s.h)
+    let half = thick / 2.0
+    let ring = std.f32.ceil(std.f32.max(s.r, thick)).to_i32_sat() + 1
+    let near = std.num.min(ring, std.num.max((all.h() + 1) / 2, 0))
+    let side = std.num.min(ring, std.num.max((all.w() + 1) / 2, 0))
+    let middle = Rect { x0: all.x0, x1: all.x1, y0: all.y0 + near, y1: all.y1 - near }
+    for part in [
+        Rect { y1: all.y0 + near, ..all }, Rect { y0: std.num.max(all.y1 - near, all.y0 + near), ..all }
+        Rect { x1: all.x0 + side, ..middle }, Rect { x0: std.num.max(all.x1 - side, all.x0 + side), ..middle }
+    ] { c.shade(part, color, { (x: f32, y: f32) -> f32 => std.f32.abs(s.distance(x, y) + half) - half }) }
+}
+
+pub fn Canvas.fill_circle(mut c: Canvas, x: f32, y: f32, r: f32, color: Color) {
+    c.shade(pixel_box(x - r - 1.0, y - r - 1.0, x + r + 1.0, y + r + 1.0), color, { (px: f32, py: f32) -> f32 => length(px - x, py - y) - r })
+}
+
+/// A ring whose line, `thick` wide, runs along radius `r`.
+pub fn Canvas.stroke_circle(mut c: Canvas, x: f32, y: f32, r: f32, thick: f32, color: Color) {
+    let out = r + thick / 2.0 + 1.0
+    c.shade(pixel_box(x - out, y - out, x + out, y + out), color, { (px: f32, py: f32) -> f32 => std.f32.abs(length(px - x, py - y) - r) - thick / 2.0 })
+}
+
+/// A line with round ends.
+pub fn Canvas.line(mut c: Canvas, x0: f32, y0: f32, x1: f32, y1: f32, thick: f32, color: Color) {
+    let half = thick / 2.0
+    let area = pixel_box(std.f32.min(x0, x1) - half - 1.0, std.f32.min(y0, y1) - half - 1.0, std.f32.max(x0, x1) + half + 1.0, std.f32.max(y0, y1) + half + 1.0)
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let long = std.f32.max(dx * dx + dy * dy, 0.000001)
+    c.shade(area, color, { (px: f32, py: f32) -> f32 =>
+        let t = std.f32.clamp(((px - x0) * dx + (py - y0) * dy) / long, 0.0, 1.0)
+        length(px - x0 - t * dx, py - y0 - t * dy) - half
+    })
+}
+
+@inline
+priv fn length(x: f32, y: f32) -> f32 { std.f32.sqrt(x * x + y * y) }
+
+/// Blends `color` through `alpha`, `w * h` bytes of coverage with their corner at `(x, y)`.
+pub fn Canvas.draw_mask(mut c: Canvas, x: i32, y: i32, w: u32, h: u32, alpha: [u8], color: Color) requires alpha.len() >= w.to_u64() * h.to_u64() {
+    let at = Rect.sized(x, y, w.to_i32(), h.to_i32()).intersect(c.clip)
+    if at.is_empty() { return }
+    let ink = color.premultiplied()
+    for py in at.y0..at.y1 {
+        let from = (py - y).to_u64() * w.to_u64()
+        let row = py.to_u64() * c.w.to_u64()
+        for px in at.x0..at.x1 {
+            let a = alpha[from + (px - x).to_u64()].to_u32()
+            if a == 0 { continue }
+            let i = row + px.to_u64()
+            c.px[i] = blend(c.px[i], if a == 255 { ink } else { scale_pixel(ink, a) })
+        }
+    }
+}
+
+/// Blends a premultiplied picture with its corner at `(x, y)`.
+pub fn Canvas.draw_image(mut c: Canvas, x: i32, y: i32, w: u32, h: u32, px: [u32]) requires px.len() >= w.to_u64() * h.to_u64() {
+    let at = Rect.sized(x, y, w.to_i32(), h.to_i32()).intersect(c.clip)
+    if at.is_empty() { return }
+    for py in at.y0..at.y1 {
+        let from = (py - y).to_u64() * w.to_u64()
+        let row = py.to_u64() * c.w.to_u64()
+        for ax in at.x0..at.x1 {
+            let i = row + ax.to_u64()
+            c.px[i] = blend(c.px[i], px[from + (ax - x).to_u64()])
+        }
+    }
+}
+
+/// A number that differs when any pixel or the size does.
+pub fn Canvas.hash(c: Canvas) -> u64 {
+    let bytes = std.bytes.Bytes.with_capacity(c.px.len() * 4 + 8)
+    bytes.push_u32_le(c.w)
+    bytes.push_u32_le(c.h)
+    for p in c.px { bytes.push_u32_le(p) }
+    std.hash.xxh64(bytes, 0)
+}

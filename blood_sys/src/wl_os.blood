@@ -1,0 +1,130 @@
+namespace blood_sys
+
+/// The C half, in `csrc/bw_wl_os.c`. Provide it at the root; everything else goes through the
+/// types below. Each call returns 0, a positive errno or one of the codes above 20000.
+pub shareable extern service WlOs {
+    priv fn recvmsg(fd: i32, mut buf: [u8], mut fds: [i32], mut n: u64, mut got: u64) -> i32 = "bw_wl_recvmsg"
+    priv fn sendmsg(fd: i32, buf: [u8], pass: i32, mut n: u64) -> i32 = "bw_wl_sendmsg"
+    priv fn socketpair(mut a: i32, mut b: i32) -> i32 = "bw_wl_socketpair"
+    priv fn close(fd: i32) -> i32 = "bw_wl_close"
+    priv fn memfd(bytes: [u8], mut fd: i32) -> i32 = "bw_wl_memfd"
+    priv fn shm_create(w: u32, h: u32, mut out: u64) -> i32 = "bw_shm_create"
+    priv fn shm_dup_fd(shm: u64, mut fd: i32) -> i32 = "bw_shm_dup_fd"
+    priv fn shm_copy(shm: u64, pixels: [u32]) -> i32 = "bw_shm_copy_u32"
+    priv fn shm_destroy(shm: u64) -> i32 = "bw_shm_destroy"
+    priv fn timer_create(mut fd: i32) -> i32 = "bw_timer_create"
+    priv fn timer_set(fd: i32, first_ns: u64, every_ns: u64) -> i32 = "bw_timer_set"
+    priv fn timer_drain(fd: i32, mut count: u64) -> i32 = "bw_timer_drain"
+}
+
+/// The kernel dropped descriptors that did not fit.
+pub const CONTROL_TRUNCATED: i32 = 20001
+/// Ancillary data that is not a whole list of descriptors.
+pub const BAD_CONTROL: i32 = 20002
+/// The most descriptors one receive brings.
+pub const MAX_RECV_FDS: u64 = 28
+
+priv fn check_os(code: i32) fails { std.os.Errno } {
+    if code != 0 { fail std.os.Errno { code } }
+}
+
+/// Closes a descriptor received or created here.
+pub fn close_fd(fd: i32) needs { WlOs } { let _ = WlOs.close(fd) }
+
+/// What one receive brought. `bytes == 0` means that the peer closed.
+@derive(Copy)
+pub struct Received { pub bytes: u64, pub fds: u64 }
+
+/// Reads what is waiting into `buf`, and descriptors into `fds`, which the caller then owns.
+/// Never waits: with nothing there it fails `EAGAIN`. After `CONTROL_TRUNCATED` or `BAD_CONTROL`
+/// every descriptor that came has been closed and the stream is out of step.
+pub fn recv_fds(fd: i32, mut buf: [u8], mut fds: [i32]) -> Received needs { WlOs } fails { std.os.Errno } {
+    let bytes: u64 = 0
+    let got: u64 = 0
+    check_os(WlOs.recvmsg(fd, mut buf, mut fds, mut bytes, mut got))?
+    Received { bytes, fds: got }
+}
+
+/// Writes what fits of `bytes` and returns how much, never waiting. `pass` goes with the first byte.
+/// It stays the caller's to close, and was sent only if this returns.
+pub fn send_fd(fd: i32, bytes: [u8], pass: Option<i32>) -> u64 needs { WlOs } fails { std.os.Errno } {
+    let n: u64 = 0
+    check_os(WlOs.sendmsg(fd, bytes, pass ?? -1, mut n))?
+    n
+}
+
+/// Two connected non-blocking sockets, for tests that stand in for a peer. The caller closes both.
+pub fn socket_pair() -> (i32, i32) needs { WlOs } fails { std.os.Errno } {
+    let a: i32 = -1
+    let b: i32 = -1
+    check_os(WlOs.socketpair(mut a, mut b))?
+    (a, b)
+}
+
+/// An anonymous file holding `bytes`, for the caller to close.
+pub fn memory_file(bytes: [u8]) -> i32 needs { WlOs } fails { std.os.Errno } {
+    let fd: i32 = -1
+    check_os(WlOs.memfd(bytes, mut fd))?
+    fd
+}
+
+/// Pixels in memory that another process can map. Whoever creates one must `destroy` it, once.
+@derive(Copy)
+pub struct ShmMap { priv handle: u64 }
+
+/// Room for `w * h` pixels, all zero. Fails `EINVAL` for an empty size and `EOVERFLOW` past 2 GiB.
+pub fn ShmMap.create(w: u32, h: u32) -> ShmMap needs { WlOs } fails { std.os.Errno } {
+    let handle: u64 = 0
+    check_os(WlOs.shm_create(w, h, mut handle))?
+    ShmMap { handle }
+}
+
+/// Another descriptor of the same memory, for the caller to send and close.
+pub fn ShmMap.dup_fd(m: ShmMap) -> i32 needs { WlOs } fails { std.os.Errno } {
+    let fd: i32 = -1
+    check_os(WlOs.shm_dup_fd(m.handle, mut fd))?
+    fd
+}
+
+/// Overwrites the first pixels. Fails `EINVAL`, writing nothing, when there are more than fit.
+pub fn ShmMap.copy_from(m: ShmMap, pixels: [u32]) needs { WlOs } fails { std.os.Errno } {
+    check_os(WlOs.shm_copy(m.handle, pixels))?
+}
+
+pub fn ShmMap.destroy(m: ShmMap) needs { WlOs } { let _ = WlOs.shm_destroy(m.handle) }
+
+/// A monotonic timer that a poll can wait for. Give it back with `close`.
+pub linear struct Timer { priv fd: i32 }
+
+pub fn Timer.create() -> Timer needs { WlOs } fails { std.os.Errno } {
+    let fd: i32 = -1
+    check_os(WlOs.timer_create(mut fd))?
+    Timer { fd }
+}
+
+/// The descriptor to poll. It stays the timer's.
+pub fn Timer.fd(t: Timer) -> i32 { t.fd }
+
+/// Expires after `first_ns`, or at once for 0, and then every `every_ns` unless that is 0.
+pub fn Timer.arm(t: Timer, first_ns: u64, every_ns: u64) needs { WlOs } fails { std.os.Errno } {
+    // The kernel takes 0 to mean stop.
+    check_os(WlOs.timer_set(t.fd, std.num.max(first_ns, 1), every_ns))?
+}
+
+/// Stops the timer and forgets expirations nobody has read.
+pub fn Timer.disarm(t: Timer) needs { WlOs } fails { std.os.Errno } {
+    check_os(WlOs.timer_set(t.fd, 0, 0))?
+    let _ = t.drain()?
+}
+
+/// How often it has expired since the last call.
+pub fn Timer.drain(t: Timer) -> u64 needs { WlOs } fails { std.os.Errno } {
+    let count: u64 = 0
+    check_os(WlOs.timer_drain(t.fd, mut count))?
+    count
+}
+
+pub fn Timer.close(move t: Timer) needs { WlOs } {
+    let Timer { fd } = move t
+    let _ = WlOs.close(fd)
+}

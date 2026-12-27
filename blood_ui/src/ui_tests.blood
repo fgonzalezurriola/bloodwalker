@@ -1,0 +1,321 @@
+namespace blood_ui
+
+bundle Screen = { blood_sys.Font, std.sys.SystemEnv, std.sys.SystemFs }
+
+const EM: TextStyle = TextStyle { face: .Regular, size: 960 }
+const YELLOW: u32 = 0xFFFF_DD33
+
+priv fn sample_view() -> LauncherView {
+    LauncherView {
+        query: "genealogia"
+        rows: [
+            RowView { title: "Genealogía de la familia", subtitle: "genealogia", spans: [Span { start: 0, end: 11 }], icon: .Thread, tag: "T3 Code" }
+            RowView { title: "Árbol genealógico", icon: .Window { name: "" }, tag: "Window" }
+            RowView { title: "Files", subtitle: "Access files", icon: .App { name: "" }, tag: "App" }
+        ]
+        total: 3
+    }
+}
+
+/// Pixels of exactly `color` inside `r`.
+priv fn count(c: Canvas, r: Rect, color: u32) -> u64 {
+    let n: u64 = 0
+    for y in r.y0..r.y1 { for x in r.x0..r.x1 { if c.at(x, y) == color { n += 1 } } }
+    n
+}
+
+/// Pixels nearer the error colour than anything else: small letters are too thin to reach it.
+priv fn reddish(c: Canvas, r: Rect) -> u64 {
+    let n: u64 = 0
+    for y in r.y0..r.y1 {
+        for x in r.x0..r.x1 { let p = c.at(x, y); if (p >> 16) & 0xFF > 120 && (p >> 8) & 0xFF < 80 { n += 1 } }
+    }
+    n
+}
+
+priv fn row_rect(l: Layout, slot: i32) -> Rect { Rect.sized(l.list.x0, l.list.y0 + slot * l.row_h, l.list.w(), l.row_h) }
+
+/// A PNG of `side_w * side_h` whose pixel data is `raw`, filter bytes and all.
+priv fn png_of(w: u32, h: u32, depth: u8, kind: u8, interlace: u8, raw: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(SIGNATURE)
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(w)
+    head.push_u32_be(h)
+    head.push_bytes([depth, kind, 0, 0, interlace])
+    push_chunk(mut out, "IHDR", head)
+    push_chunk(mut out, "IDAT", std.compress.deflate.deflate_zlib(raw))
+    push_chunk(mut out, "IEND", [])
+    out
+}
+
+priv fn fault(file: [u8]) -> str { try { decode_png(file)?; "ok" } catch { e => match e { .NotPng => "NotPng", .Malformed => "Malformed", .Unsupported => "Unsupported", .TooLarge => "TooLarge" } } }
+
+test "a still at 1x and 1.5x: size, corners, and a PNG that reads back the same" {
+    provide { Screen } {
+        let r = Renderer.open([])?
+        defer Renderer.close(move r)
+        for scale in [120u32, 180] {
+            let l = r.draw(sample_view(), 160, 170, scale)
+            assert r.canvas.w == 160 * scale / 120 && r.canvas.h == 170 * scale / 120
+            assert r.canvas.w.to_i32() == l.card.x1 && r.canvas.h.to_i32() == l.card.y1
+            // The corners are cut off and the inside is solid.
+            assert r.canvas.at(0, 0) == 0 && r.canvas.at(l.card.x1 - 1, l.card.y1 - 1) == 0
+            assert r.canvas.at(l.card.x1 / 2, l.search.y0 + 4) == 0xFF18_1818
+            let back = decode_png(encode_png(r.canvas))?
+            assert back.w == r.canvas.w && back.h == r.canvas.h
+            // Solid pixels survive exactly; those on a cut corner may round.
+            for i in 0..back.px.len() { if r.canvas.px[i] >> 24 == 255 { assert back.px[i] == r.canvas.px[i] } }
+        }
+    }
+}
+
+test "a full window at 1x and 1.5x shows the chosen row, its keys and the footer" {
+    provide { Screen } {
+        let r = Renderer.open([])?
+        defer Renderer.close(move r)
+        for scale in [120u32, 180] {
+            let view = sample_view()
+            view.selected = 1
+            let l = r.draw(view, 680, 480, scale)
+            assert r.canvas.w == 680 * scale / 120 && l.visible == 7
+            let plain = r.canvas.at(l.card.x1 / 2, row_rect(l, 5).y0)
+            assert plain == 0xFF18_1818
+            // Between the title and the tag there is only the tint, on the chosen row alone.
+            let middle = l.card.x1 * 6 / 10
+            assert r.canvas.at(middle, row_rect(l, 1).y0 + l.row_h / 2) != plain
+            assert r.canvas.at(middle, row_rect(l, 0).y0 + l.row_h / 2) == plain
+            assert r.canvas.at(middle, row_rect(l, 2).y0 + l.row_h / 2) == plain
+            assert r.canvas.at(l.card.x1 / 2, l.footer.y0) != plain
+            let hash = r.canvas.hash()
+            view.problem = "cannot start"
+            r.draw(view, 680, 480, scale)
+            assert r.canvas.hash() != hash
+            assert reddish(r.canvas, l.footer) > 0
+        }
+    }
+}
+
+test "a highlight covers whole letters outside ASCII" {
+    provide { Screen } {
+        let f = Fonts.open()?
+        defer Fonts.close(move f)
+        let title = "Genealogía de"
+        let look = Look { style: EM, color: rgb(ON_SURFACE), marked_style: TextStyle { face: .Bold, ..EM }, marked_color: rgb(PRIMARY) }
+        let bold = f.measure("Genealogía", look.marked_style)
+        let c = Canvas.new(200, 30)
+        f.draw(mut c, 2, 20, title, merge_spans([Span { start: 0, end: 11 }], title.len()), look, 190)
+        let marked = Rect.sized(0, 0, bold + 2, 30)
+        let rest = Rect { x0: bold + 3, y0: 0, x1: 200, y1: 30 }
+        assert count(c, marked, YELLOW) > 0 && count(c, marked, 0xFFE4_E4EF) == 0
+        assert count(c, rest, YELLOW) == 0 && count(c, rest, 0xFFE4_E4EF) > 0
+
+        // "a" is left out, and nothing else.
+        let whole = c.hash()
+        c.clear()
+        f.draw(mut c, 2, 20, title, [Span { start: 0, end: 10 }], look, 190)
+        assert c.hash() != whole
+        // A span that ends inside "í" does not break the letter.
+        c.clear()
+        f.draw(mut c, 2, 20, title, [Span { start: 0, end: 9 }, Span { start: 10, end: 11 }], look, 190)
+        assert c.hash() == whole
+    }
+}
+
+test "spans are put in order, joined and clipped" {
+    let s = merge_spans([Span { start: 8, end: 99 }, Span { start: 0, end: 2 }, Span { start: 2, end: 4 }, Span { start: 6, end: 6 }, Span { start: 9, end: 10 }], 12)
+    assert s == [Span { start: 0, end: 4 }, Span { start: 8, end: 12 }]
+    assert merge_spans([Span { start: 5, end: 9 }], 3) == []
+}
+
+test "long text ends in dots within its room, and long queries keep their end" {
+    provide { Screen } {
+        let r = Renderer.open([])?
+        defer Renderer.close(move r)
+        let c = Canvas.new(300, 30)
+        let look = Look.plain(EM, rgb(ON_SURFACE))
+        let long = "Příliš žluťoučký kůň ".repeat(40)
+        for room in 0i32..90 {
+            c.clear()
+            let wide = r.fonts.draw(mut c, 10, 20, long, [], look, room)
+            assert wide <= room
+            // A letter may lean a pixel or two past its advance.
+            assert count(c, Rect { x0: 10 + room + 3, y0: 0, x1: 300, y1: 30 }, 0) == (287 - room).to_u64() * 30
+        }
+        let view = LauncherView { query: long }
+        r.draw(view, 680, 480, 120)
+        let before = r.canvas.hash()
+        view.query.push("x")
+        r.draw(view, 680, 480, 120)
+        assert r.canvas.hash() != before
+    }
+}
+
+test "nothing found says so, and a placeholder stands in for no query" {
+    provide { Screen } {
+        let r = Renderer.open([])?
+        defer Renderer.close(move r)
+        let l = r.draw(LauncherView { query: "zzzz" }, 680, 480, 120)
+        assert count(r.canvas, l.list, 0xFF95_A99F) > 0
+        assert count(r.canvas, l.list, YELLOW) == 0
+        let typed = r.canvas.hash()
+        r.draw(LauncherView {}, 680, 480, 120)
+        assert count(r.canvas, l.search, 0xFF64_6464) > 0
+        assert r.canvas.hash() != typed
+    }
+}
+
+test "any size a compositor may ask for is drawn, and its parts stay inside it" {
+    provide { Screen } {
+        let r = Renderer.open([])?
+        defer Renderer.close(move r)
+        let view = sample_view()
+        view.total = 90
+        view.first = 80
+        view.selected = 81
+        view.hovered = .Some(80)
+        let sides: [u32; 10] = [0, 1, 2, 7, 28, 59, 111, 199, 200, 330]
+        for scale in [30u32, 120, 150, 180, 360] {
+            for w in sides {
+                for h in sides {
+                    let l = r.draw(view, w, h, scale)
+                    for part in [l.search, l.list, l.footer] { assert part == part.intersect(l.card) || part.is_empty() }
+                    assert l.search.y1 <= l.list.y0 && l.list.y1 <= l.footer.y0
+                    r.draw(LauncherView {}, w, h, scale)
+                }
+            }
+        }
+    }
+}
+
+test "a point finds its row at any scale, and nothing outside the list" {
+    for scale in [120u32, 150, 180, 240] {
+        let l = Layout.compute(680, 480, scale)
+        assert l.visible == 7
+        let top = l.list.y0.to_f32() * 120.0 / scale.to_f32()
+        for i in 0u64..7 { assert l.row_at(300.0, top + 52.0 * i.to_f32() + 26.0) == .Some(i) }
+        assert l.row_at(300.0, 20.0) == .None
+        assert l.row_at(300.0, 470.0) == .None
+        assert l.row_at(-1.0, 200.0) == .None && l.row_at(680.0, 200.0) == .None
+        assert l.row_at(std.f32.NAN, std.f32.NAN) == .None
+        assert l.row_at(std.f32.INFINITY, 200.0) == .None
+    }
+}
+
+test "the same view gives the same pixels, whatever was drawn before" {
+    provide { Screen } {
+        let a = Renderer.open([])?
+        defer Renderer.close(move a)
+        let b = Renderer.open([])?
+        defer Renderer.close(move b)
+        let view = sample_view()
+        a.draw(view, 680, 480, 180)
+        let first = a.canvas.hash()
+        let bytes = encode_png(a.canvas)
+        a.draw(view, 680, 480, 180)
+        assert a.canvas.hash() == first
+        // Another renderer, with other glyphs, another size and another clip behind it.
+        b.draw(LauncherView { query: "ďábelské ódy" }, 90, 40, 360)
+        b.draw(LauncherView {}, 680, 480, 120)
+        b.draw(view, 680, 480, 180)
+        assert b.canvas.hash() == first
+        assert std.bytes.cmp(encode_png(b.canvas), bytes) == .Equal
+        view.selected = 1
+        b.draw(view, 680, 480, 180)
+        assert b.canvas.hash() != first
+    }
+}
+
+test "the glyph cache starts over instead of growing" {
+    provide { Screen } {
+        let f = Fonts.open()?
+        defer Fonts.close(move f)
+        for size in 0i32..40 {
+            for ch in 33u32..127 {
+                let text = ""
+                text.push_char(std.text.Char(ch))
+                f.measure(text, TextStyle { face: .Regular, size: 640 + size * 16 })
+            }
+            assert f.cached() <= 2048
+        }
+        // 3,760 different glyphs went by.
+        assert f.cached() > 0
+    }
+}
+
+test "PNG: every colour type and filter" {
+    // Grey, then grey with one clear value.
+    let grey = decode_png(png_of(2, 1, 8, 0, 0, [0, 0, 255]))?
+    assert grey.px == [0xFF00_0000, 0xFFFF_FFFF]
+    // One bit per pixel, two rows of nine.
+    let bits = decode_png(png_of(9, 2, 1, 0, 0, [0, 0x80, 0x80, 0, 0, 0]))?
+    assert bits.px[0] == 0xFFFF_FFFF && bits.px[1] == 0xFF00_0000 && bits.px[8] == 0xFFFF_FFFF && bits.px[9] == 0xFF00_0000
+    // Grey with alpha, premultiplied on the way in.
+    assert decode_png(png_of(1, 1, 8, 4, 0, [0, 255, 0]))?.px == [0]
+    // Sixteen bits keep their high half.
+    assert decode_png(png_of(1, 1, 16, 2, 0, [0, 0x12, 9, 0x34, 9, 0x56, 9]))?.px == [0xFF12_3456]
+    // Left, up, average and Paeth, one row each, all adding up to the same colour.
+    let rows: [u8] = [
+        1, 10, 20, 30, 0, 0, 0
+        2, 0, 0, 0, 0, 0, 0
+        3, 5, 10, 15, 0, 0, 0
+        4, 0, 0, 0, 0, 0, 0
+    ]
+    let filtered = decode_png(png_of(2, 4, 8, 2, 0, rows))?
+    assert filtered.px.len() == 8
+    for p in filtered.px { assert p == 0xFF0A_141E }
+}
+
+test "PNG: too large is refused before it is inflated" {
+    assert fault(png_of(257, 1, 8, 6, 0, [0])) == "TooLarge"
+    assert fault(png_of(1, 0xFFFF_FFFF, 8, 6, 0, [0])) == "TooLarge"
+    // A small header over data that inflates to far more.
+    assert fault(png_of(1, 1, 8, 6, 0, Vec.filled<u8>(4_000_000, 0))) == "TooLarge"
+    // The largest one allowed.
+    let most = decode_png(png_of(256, 256, 8, 6, 0, Vec.filled<u8>(256 * 1025, 0)))?
+    assert most.px.len() == 65536
+}
+
+test "PNG: broken files are refused" {
+    let good = png_of(2, 2, 8, 6, 0, [0, 1, 2, 3, 255, 4, 5, 6, 255, 0, 7, 8, 9, 255, 1, 2, 3, 128])
+    assert fault(good) == "ok"
+    assert fault([]) == "NotPng"
+    assert fault("GIF89a, not a picture of ours") == "NotPng"
+    // Cut anywhere, it ends too early.
+    for n in 8..good.len() { assert fault(good.view_range(0, n)) == "Malformed" }
+    // One wrong bit anywhere after the signature breaks a checksum, a length or the order.
+    for i in 8..good.len() {
+        let bad = good.view_of().to_vec()
+        bad[i] = bad[i] ^ 1
+        assert fault(bad) != "ok"
+    }
+    assert fault(png_of(0, 2, 8, 6, 0, [0])) == "Malformed"
+    assert fault(png_of(1, 1, 7, 6, 0, [0, 0, 0, 0, 0])) == "Malformed"
+    assert fault(png_of(1, 1, 8, 5, 0, [0, 0, 0, 0, 0])) == "Malformed"
+    assert fault(png_of(1, 1, 8, 6, 1, [0, 0, 0, 0, 0])) == "Unsupported"
+    // Too little data, an unknown filter, and a palette picture without its palette.
+    assert fault(png_of(1, 1, 8, 6, 0, [0, 0, 0, 0])) == "Malformed"
+    assert fault(png_of(1, 1, 8, 6, 0, [5, 0, 0, 0, 0])) == "Malformed"
+    assert fault(png_of(1, 1, 8, 3, 0, [0, 0])) == "Malformed"
+}
+
+test "icons: found by name or path, scaled, and never outside their directories" {
+    provide { Screen } {
+        std.r#test.with_temp_dir("bw-icons-") { dir =>
+            let apps = "$dir/icons/hicolor/64x64/apps"
+            std.sys.Fs.make_dir_all(apps)?
+            let c = Canvas.new(64, 32)
+            c.fill_rect(c.bounds(), rgb(0x336699))
+            std.sys.Fs.write("$apps/tool.png", encode_png(c).into_vec())?
+            std.sys.Fs.write("$dir/secret.png", encode_png(c).into_vec())?
+            std.sys.Fs.write("$apps/broken.png", [110u8, 111, 112])?
+            let icons = IconCache.new([dir.clone(), "relative"])
+            let .Some(found) = icons.get("tool", 32) else { assert false; return }
+            assert found.w == 32 && found.h == 16 && found.px[0] == 0xFF33_6699
+            assert icons.get("$dir/secret.png", 16) is .Some(_)
+            for name in ["", "broken", "missing", "../../../../secret", ".hidden", "$dir/none.png"] { assert icons.get(name, 32) is .None }
+            for i in 0..600 { icons.get("name-$i", 32) }
+            assert icons.len() <= 256
+        }?
+    }
+}

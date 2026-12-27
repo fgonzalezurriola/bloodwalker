@@ -13,6 +13,8 @@ pub struct DesktopApp {
     pub work_dir: str
     pub terminal: bool
     pub try_exec: str
+    /// `Icon`: a name to look up, or an absolute path.
+    pub icon: str = ""
 }
 
 /// Why an `Exec` line is not launched.
@@ -345,7 +347,7 @@ pub fn parse_desktop(text: str, id: str, path: str, session: Session) -> Reading
     if !is_shown_in(session.desktops, only, not) { return .Hidden }
     if name.value.trim().len() == 0 { return .Malformed("no Name") }
     if exec.len() == 0 { return .Malformed("no Exec") }
-    let argv = try { parse_exec(exec, ExecContext { name: name.value.clone(), icon, path: path.clone() })? } catch {
+    let argv = try { parse_exec(exec, ExecContext { name: name.value.clone(), icon: icon.clone(), path: path.clone() })? } catch {
         BadExec { fault } => { return .Malformed("Exec: ${std.text.show(fault)}") }
     }
     .App(DesktopApp {
@@ -359,6 +361,7 @@ pub fn parse_desktop(text: str, id: str, path: str, session: Session) -> Reading
         work_dir
         terminal
         try_exec
+        icon
     })
 }
 
@@ -472,6 +475,7 @@ pub fn DesktopApp.to_entry(a: DesktopApp) -> Entry {
         title: a.name.clone()
         subtitle: if a.comment.len() > 0 { a.comment.clone() } else { a.generic_name.clone() }
         keywords: "${a.generic_name} ${a.keywords} $program".trim()
+        icon: a.icon.clone()
         action: .Launch { argv: a.argv.clone(), cwd: a.work_dir.clone(), terminal: a.terminal }
     }
 }

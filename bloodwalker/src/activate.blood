@@ -1,0 +1,52 @@
+namespace bloodwalker
+
+/// An entry's action with everything it takes checked, ready to be carried out. What can go wrong
+/// before anything has started goes wrong in `prepare`.
+pub enum Prepared {
+    Start(Plan)
+    OpenThread(Plan)
+    Focus { id: u64 }
+}
+
+/// `t3_bin` is the program that opens T3 Code's links.
+pub fn prepare(entry: Entry, t3_bin: str, session: Session) -> Prepared needs { blood_ipc_sys.Ipc } fails { LaunchError } {
+    match entry.action {
+        .Launch { argv, cwd, terminal } => .Start(plan_launch(argv, cwd, terminal, session)?)
+        .OpenThread { url } => .OpenThread(plan_t3(t3_bin, url)?)
+        .FocusWindow { id } => .Focus { id }
+    }
+}
+
+/// What `carry_out` would do, for `--dry-run`.
+pub fn Prepared.describe(p: Prepared) -> str {
+    match p {
+        .Start(plan) | .OpenThread(plan) => show_plan(plan)
+        .Focus { id } => "focus window $id\n"
+    }
+}
+
+/// Does it, and says what was done. `title` names the entry.
+pub fn Prepared.carry_out(p: Prepared, title: str, session: Session) -> str needs { blood_ipc_sys.Ipc, std.sys.Clock } fails { LaunchError } {
+    match p {
+        .Start(plan) => {
+            let pid = plan.start()?
+            "started ${printable(title)}, pid $pid\n"
+        }
+        .OpenThread(plan) => match open_thread(plan, session.niri_socket)? {
+            .Focused { id } => "opened the thread and focused window $id\n"
+            .LeftAlone => "opened the thread; no single T3 Code window to focus\n"
+            .NoCompositor => "opened the thread; niri did not answer, so focus was left alone\n"
+        }
+        .Focus { id } => {
+            focus_window(session.niri_socket, id) catch { why => fail .Window { why } }
+            "focused window $id\n"
+        }
+    }
+}
+
+priv fn show_plan(p: Plan) -> str {
+    let out = "program: ${printable(p.program)}\n"
+    for i in 0..p.argv.len() { out.push("argv[$i]: ${std.text.fmt_quoted(p.argv[i])}\n") }
+    if p.cwd.len() > 0 { out.push("cwd: ${printable(p.cwd)}\n") }
+    out
+}

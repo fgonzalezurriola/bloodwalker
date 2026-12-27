@@ -1,0 +1,237 @@
+namespace bloodwalker
+
+const KEY_BACKSPACE: u32 = 0xFF08
+const KEY_RETURN: u32 = 0xFF0D
+const KEY_KP_ENTER: u32 = 0xFF8D
+const KEY_ISO_ENTER: u32 = 0xFE34
+const KEY_ESCAPE: u32 = 0xFF1B
+const KEY_UP: u32 = 0xFF52
+const KEY_DOWN: u32 = 0xFF54
+const KEY_PAGE_UP: u32 = 0xFF55
+const KEY_PAGE_DOWN: u32 = 0xFF56
+const KEY_F1: u32 = 0xFFBE
+
+const MAX_QUERY_BYTES: u64 = 1024
+/// Rows that one step of a wheel moves.
+const ROWS_PER_STEP: i64 = 2
+
+/// What a key or a click asks for.
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    /// Nothing changed.
+    Idle
+    Redraw
+    /// As `Redraw`, after the query was cut: a dead key waiting to be completed is off too.
+    Cut
+    Close
+    /// Activate the entry at this place in the snapshot.
+    Open { entry: u64 }
+}
+
+/// The launcher without its window: a query, what it finds, and which result is chosen.
+pub struct Launcher {
+    pub snapshot: Snapshot
+    pub query: str
+    /// The chosen result, from 0 at the best.
+    pub selected: u64 = 0
+    /// The first result in view.
+    pub first: u64 = 0
+    pub visible: u64 = 0
+    pub hovered: Option<u64> = .None
+    pub problem: str = ""
+    priv found: blood_fff.SearchResults = blood_fff.SearchResults {}
+    priv scratch: blood_fff.SearchScratch
+    priv limit: u64 = blood_fff.DEFAULT_LIMIT
+    /// Wheel movement that has not yet made a row, in 120ths of a step.
+    priv scroll: i64 = 0
+}
+
+pub fn Launcher.new(move snapshot: Snapshot, query: str) -> Launcher {
+    let l = Launcher { snapshot, query: query.clone(), scratch: blood_fff.SearchScratch.new() }
+    l.search()
+    l
+}
+
+/// How many results there are, in view or not.
+pub fn Launcher.total(l: Launcher) -> u64 { l.found.total }
+
+/// The entry behind result `place`.
+pub fn Launcher.entry_at(l: Launcher, place: u64) -> Option<u64> {
+    if place < l.found.matches.len() { .Some(l.found.matches[place].index) } else { .None }
+}
+
+fn Launcher.search(mut l: Launcher) {
+    let route = route_query(l.query)
+    l.snapshot.corpus.search(route.text, blood_fff.SearchOptions { limit: l.limit, kinds: route.kinds }, mut l.scratch, mut l.found)
+}
+
+/// Searches afresh and goes back to the best result.
+fn Launcher.restart(mut l: Launcher) {
+    l.selected = 0
+    l.first = 0
+    l.scroll = 0
+    l.hovered = .None
+    l.problem = ""
+    l.limit = blood_fff.DEFAULT_LIMIT
+    l.search()
+}
+
+/// Says how many rows there is room for, and keeps the chosen one among them.
+pub fn Launcher.set_visible(mut l: Launcher, rows: u64) {
+    l.visible = rows
+    l.reveal()
+}
+
+/// Ranks further down when the view comes near the end of what has been ranked.
+fn Launcher.reach(mut l: Launcher, place: u64) {
+    while place >= l.found.matches.len() && l.found.matches.len() < l.found.total {
+        l.limit = l.limit.saturating_mul(2)
+        l.search()
+    }
+}
+
+fn Launcher.reveal(mut l: Launcher) {
+    let rows = std.num.max(l.visible, 1)
+    l.reach(std.num.max(l.selected, l.first) + rows)
+    let last = l.found.matches.len().saturating_sub(1)
+    if l.selected > last { l.selected = last }
+    if l.selected < l.first { l.first = l.selected }
+    if l.selected >= l.first + rows { l.first = l.selected + 1 - rows }
+    l.first = std.num.min(l.first, l.found.matches.len().saturating_sub(rows))
+}
+
+/// Chooses the result `by` places away, stopping at either end.
+pub fn Launcher.step(mut l: Launcher, by: i64) -> Outcome {
+    let was = l.selected
+    let to = l.selected.to_i64() + by
+    l.selected = if to < 0 { 0 } else { std.num.min(to.to_u64(), l.found.total.saturating_sub(1)) }
+    l.reveal()
+    if l.selected == was { .Idle } else { .Redraw }
+}
+
+pub fn Launcher.on_key(mut l: Launcher, sym: u32, mods: blood_sys.Modifiers, text: str) -> Outcome {
+    let page = std.num.max(l.visible, 1).to_i64()
+    match sym {
+        KEY_ESCAPE => return .Close
+        KEY_RETURN | KEY_KP_ENTER | KEY_ISO_ENTER => return l.open(l.selected)
+        KEY_UP => return l.step(-1)
+        KEY_DOWN => return l.step(1)
+        KEY_PAGE_UP => return l.step(-page)
+        KEY_PAGE_DOWN => return l.step(page)
+        KEY_BACKSPACE => return if mods.ctrl() { l.cut_word() } else { l.cut_char() }
+        _ => {}
+    }
+    if sym >= KEY_F1 && sym < KEY_F1 + blood_ui.QUICK_KEYS.to_u32() { return l.open_row((sym - KEY_F1).to_u64()) }
+    if mods.ctrl() && !mods.alt() && !mods.super() {
+        // Caps Lock makes these capitals.
+        return match if sym >= 'A' && sym <= 'Z' { sym + 32 } else { sym } {
+            'n' => l.step(1)
+            'p' => l.step(-1)
+            'w' => l.cut_word()
+            'u' => l.cut_to(0)
+            _ => .Idle
+        }
+    }
+    if mods.ctrl() || mods.alt() || mods.super() { return .Idle }
+    l.type_text(text)
+}
+
+fn Launcher.type_text(mut l: Launcher, text: str) -> Outcome {
+    let added = false
+    for ch in text.chars() {
+        if ch < 32 || (ch >= 127 && ch < 160) || l.query.len() + 4 > MAX_QUERY_BYTES { continue }
+        l.query.push_char(ch)
+        added = true
+    }
+    if !added { return .Idle }
+    l.restart()
+    .Redraw
+}
+
+fn Launcher.cut_to(mut l: Launcher, len: u64) -> Outcome {
+    if len >= l.query.len() { return .Idle }
+    let kept = l.query[0..len].clone()
+    l.query = kept
+    l.restart()
+    .Cut
+}
+
+/// Takes the last character off, together with the accents that sit on it.
+fn Launcher.cut_char(mut l: Launcher) -> Outcome {
+    let base: u64 = 0
+    let at: u64 = 0
+    while at < l.query.len() {
+        let d = std.text.decode_char(l.query, at)
+        if !(d.c >= 0x300 && d.c <= 0x36F) { base = at }
+        at += d.len
+    }
+    l.cut_to(base)
+}
+
+/// Takes the last word off, and the spaces after it.
+fn Launcher.cut_word(mut l: Launcher) -> Outcome {
+    let end = l.query.trim_end().len()
+    while end > 0 && l.query.byte(end - 1) != ' ' { end -= 1 }
+    l.cut_to(end)
+}
+
+fn Launcher.open(l: Launcher, place: u64) -> Outcome {
+    match l.entry_at(place) { .Some(entry) => .Open { entry }, .None => .Idle }
+}
+
+/// Activates the row `slot` places below the first one in view.
+pub fn Launcher.open_row(l: Launcher, slot: u64) -> Outcome { if slot < l.visible { l.open(l.first + slot) } else { .Idle } }
+
+/// Marks the row under the pointer, if any.
+pub fn Launcher.hover(mut l: Launcher, slot: Option<u64>) -> Outcome {
+    let now: Option<u64> = .None
+    if slot is .Some(s) && l.first + s < l.found.matches.len() { now = .Some(l.first + s) }
+    if now == l.hovered { return .Idle }
+    l.hovered = now
+    .Redraw
+}
+
+/// Moves the view by a wheel or a touchpad. The chosen row comes along when it would be left behind.
+pub fn Launcher.on_scroll(mut l: Launcher, steps_120: i32) -> Outcome {
+    l.scroll += steps_120.to_i64() * ROWS_PER_STEP
+    let rows = l.scroll / 120
+    l.scroll -= rows * 120
+    if rows == 0 || l.visible == 0 { return .Idle }
+    let was = l.first
+    let to = std.num.max(l.first.to_i64() + rows, 0).to_u64()
+    l.reach(to + l.visible)
+    l.first = std.num.min(to, l.found.matches.len().saturating_sub(l.visible))
+    if l.first == was { return .Idle }
+    l.hovered = .None
+    l.selected = std.num.clamp(l.selected, l.first, l.first + l.visible - 1)
+    .Redraw
+}
+
+/// What to draw: the rows in view and what is around them.
+pub fn Launcher.view(l: Launcher) -> blood_ui.LauncherView {
+    let to = std.num.min(l.first + l.visible, l.found.matches.len())
+    blood_ui.LauncherView {
+        query: l.query.clone()
+        rows: [l.row(i) for i in std.num.min(l.first, to)..to]
+        first: l.first
+        total: l.total()
+        selected: l.selected
+        hovered: l.hovered
+        problem: l.problem.clone()
+    }
+}
+
+fn Launcher.row(l: Launcher, place: u64) -> blood_ui.RowView {
+    let e: view Entry = l.snapshot.entries[l.found.matches[place].index]
+    blood_ui.RowView {
+        title: e.title.clone()
+        subtitle: e.subtitle.clone()
+        spans: [blood_ui.Span { start: s.start, end: s.end } for s in l.found.spans_of(place)]
+        icon: match e.kind {
+            .Desktop => .App { name: e.icon.clone() }
+            .T3Thread => .Thread
+            .NiriWindow => .Window { name: e.icon.clone() }
+        }
+        tag: match e.kind { .Desktop => "App", .T3Thread => "T3 Code", .NiriWindow => "Window" }
+    }
+}
