@@ -1,0 +1,298 @@
+namespace blood_ipc_sys
+
+bundle LiveDaemon = { Ipc, Resident, std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.SystemEnv }
+
+priv fn server_error(dir: str) -> str needs { Resident } {
+    try { let s = Server.open(dir)?; s.close(); "" } catch { ServerError.Taken => "taken", ServerError.Os { code, .. } => errno_text(code) }
+}
+
+priv fn errno_text(code: i32) -> str { std.os.Errno { code }.message() }
+
+/// What a client reads back, or how that failed.
+priv fn answer(c: Socket) -> str needs { Ipc } {
+    let line = std.bytes.Bytes.new()
+    try { c.read_line(mut line, 1000, soon())?; std.text.from_utf8_lossy(line) } catch { std.os.Errno { code } => errno_text(code) }
+}
+
+/// Waits for the server to have something to do, does it, and echoes commands back in capitals.
+priv fn turn(mut s: Server) -> u64 needs { Ipc, Resident } fails { std.os.Errno } {
+    let fds: Vec<i32> = []
+    let events: Vec<i32> = []
+    s.interest(mut fds, mut events)
+    let got = Vec.filled<i32>(fds.len(), 0)
+    let left = s.timeout_ms()
+    poll_many(fds, events, mut got, if left < 0 { 50 } else { std.num.min(left, 50) })?
+    let asked: Vec<Request> = []
+    s.serve(mut asked)
+    for r in asked { s.reply(r.client, std.text.ascii_upper_str(r.line)) }
+    asked.len()
+}
+
+test "one server at a time, and its socket is private" {
+    provide { LiveDaemon } {
+        let t = std.r#test.TempDir.with_prefix("bw-srv")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Server.open(t.path())?
+        let second = server_error(t.path())
+        let modes = try { [std.sys.Fs.stat(t.join(SOCKET_NAME)?)?.mode & 0o777, std.sys.Fs.stat(t.join(LOCK_NAME)?)?.mode & 0o777] }
+        s.close()
+        assert second == "taken" && modes? == [0o600, 0o600]
+        // The socket goes with it and the lock file stays, free to be taken.
+        assert !std.sys.Fs.exists(t.join(SOCKET_NAME)?)? && std.sys.Fs.exists(t.join(LOCK_NAME)?)?
+        assert server_error(t.path()) == ""
+    }
+}
+
+test "only a dead socket of ours is cleared away" {
+    provide { LiveDaemon } {
+        let t = std.r#test.TempDir.with_prefix("bw-srv")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join(SOCKET_NAME)?
+        std.sys.write_text(path, "mine")?
+        assert server_error(t.path()) == errno_text(std.os.ENOTSOCK)
+        assert std.sys.Fs.read_text(path)? == "mine"
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.symlink("elsewhere.sock", path)?
+        assert server_error(t.path()) == errno_text(std.os.ELOOP)
+        std.sys.Fs.remove(path)?
+        // One that answers belongs to somebody, lock or no lock.
+        let alive = Socket.listen(path, 4)?
+        assert server_error(t.path()) == errno_text(std.os.EADDRINUSE)
+        alive.close()
+        assert std.sys.Fs.exists(path)?
+        assert server_error(t.path()) == ""
+        // Closing leaves alone what has taken the path since.
+        let s = Server.open(t.path())?
+        let replaced = try { std.sys.Fs.remove(path)?; std.sys.write_text(path, "another")? }
+        s.close()
+        replaced?
+        assert std.sys.Fs.read_text(path)? == "another"
+    }
+}
+
+test "a runtime directory must be ours alone" {
+    provide { LiveDaemon } {
+        let t = std.r#test.TempDir.with_prefix("bw-srv")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        assert server_error("") == errno_text(std.os.EINVAL)
+        assert server_error("tmp") == errno_text(std.os.EINVAL)
+        assert server_error(t.join("none")?) == errno_text(std.os.ENOENT)
+        assert server_error("/usr") == errno_text(std.os.EPERM)
+        assert server_error("/tmp") == errno_text(std.os.EPERM)
+        std.sys.write_text(t.join("file")?, "")?
+        assert server_error(t.join("file")?) == errno_text(std.os.ENOTDIR)
+        // The lock is opened where it stands, not where a link leads.
+        std.sys.Fs.symlink(t.join("file")?, t.join(LOCK_NAME)?)?
+        assert server_error(t.path()) == errno_text(std.os.ELOOP)
+    }
+}
+
+test "commands are answered in order, however they are cut up" {
+    provide { LiveDaemon } {
+        let t = std.r#test.TempDir.with_prefix("bw-srv")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Server.open(t.path())?
+        defer Server.close(move s)
+        let c = Socket.connect(t.join(SOCKET_NAME)?, soon())?
+        defer Socket.close(move c)
+        c.send_all("one\ntw", soon())?
+        assert turn(mut s)? == 1 && answer(c) == "ONE"
+        assert turn(mut s)? == 0
+        c.send_all("o\n", soon())?
+        assert turn(mut s)? == 1 && answer(c) == "TWO"
+        // As long as a command may be.
+        let long = "x".repeat(MAX_COMMAND)
+        c.send_all("$long\n", soon())?
+        assert turn(mut s)? == 1
+        let line = std.bytes.Bytes.new()
+        c.read_line(mut line, 5000, soon())?
+        assert line.len() == MAX_COMMAND
+    }
+}
+
+test "a command past the limit is refused, and half of one is dropped" {
+    provide { LiveDaemon } {
+        let t = std.r#test.TempDir.with_prefix("bw-srv")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Server.open(t.path())?
+        defer Server.close(move s)
+        let c = Socket.connect(t.join(SOCKET_NAME)?, soon())?
+        defer Socket.close(move c)
+        c.send_all("x".repeat(100000), soon())?
+        assert turn(mut s)? == 0
+        assert answer(c) == "err the command is too long"
+        turn(mut s)?
+        assert s.client_count() == 0
+        let half = Socket.connect(t.join(SOCKET_NAME)?, soon())?
+        let sent = try half.send_all("togg", soon())
+        half.close()
+        sent?
+        assert turn(mut s)? == 0
+        turn(mut s)?
+        assert s.client_count() == 0
+    }
+}
+
+test "a silent client is dropped in time and holds up nobody" {
+    provide { LiveDaemon } {
+        let t = std.r#test.TempDir.with_prefix("bw-srv")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Server.open(t.path())?
+        defer Server.close(move s)
+        let slow = Socket.connect(t.join(SOCKET_NAME)?, soon())?
+        defer Socket.close(move slow)
+        slow.send_all("nev", soon())?
+        turn(mut s)?
+        let began = std.perf.now_ns()
+        let quick = Socket.connect(t.join(SOCKET_NAME)?, soon())?
+        defer Socket.close(move quick)
+        quick.send_all("ping\n", soon())?
+        assert turn(mut s)? == 1 && answer(quick) == "PING"
+        assert std.perf.now_ns() - began < 100_000_000
+        // Another byte now and then buys no more time.
+        while s.client_count() > 0 && std.perf.now_ns() - began < 2_000_000_000 {
+            let _ = try slow.send_all("e", soon())
+            turn(mut s)?
+        }
+        let took = std.perf.now_ns() - began
+        assert took > 300_000_000 && took < 1_000_000_000
+        assert s.timeout_ms() == -1
+    }
+}
+
+test "the seventeenth client waits its turn" {
+    provide { LiveDaemon } {
+        let t = std.r#test.TempDir.with_prefix("bw-srv")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Server.open(t.path())?
+        defer Server.close(move s)
+        let silent = Vec.new_linear<Socket>()
+        defer Vec.drain_with(move silent) { move c => c.close() }
+        for _ in 0..MAX_CLIENTS { silent.push_linear(Socket.connect(t.join(SOCKET_NAME)?, soon())?) }
+        turn(mut s)?
+        assert s.client_count() == MAX_CLIENTS
+        let last = Socket.connect(t.join(SOCKET_NAME)?, soon())?
+        defer Socket.close(move last)
+        last.send_all("hello\n", soon())?
+        // Nothing to spin on: the listener is not even looked at.
+        let fds: Vec<i32> = []
+        let events: Vec<i32> = []
+        s.interest(mut fds, mut events)
+        assert fds.len() == MAX_CLIENTS
+        let limit = soon()
+        while limit.left_ms() > 0 && turn(mut s)? == 0 {}
+        assert answer(last) == "HELLO"
+        assert limit.left_ms() > 1000
+    }
+}
+
+test "a client that never reads its answers is let go" {
+    provide { LiveDaemon } {
+        let t = std.r#test.TempDir.with_prefix("bw-srv")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Server.open(t.path())?
+        defer Server.close(move s)
+        let c = Socket.connect(t.join(SOCKET_NAME)?, soon())?
+        defer Socket.close(move c)
+        c.send_all("x\n", soon())?
+        let asked: Vec<Request> = []
+        s.serve(mut asked)
+        s.serve(mut asked)
+        assert asked.len() == 1
+        let long = "y".repeat(60000)
+        for _ in 0..10 { s.reply(asked[0].client, long) }
+        s.serve(mut asked)
+        assert s.client_count() == 0
+        // Nobody is there to hear this.
+        s.reply(asked[0].client, "late")
+    }
+}
+
+test "events, signals and the size of the process" {
+    provide { LiveDaemon } {
+        let e = Event.open()?
+        defer Event.close(move e)
+        let got: [i32; 1] = [0]
+        poll_many([e.fd()], [POLLIN], mut got, 0)?
+        assert got[0] == 0
+        e.bell().ring()
+        e.bell().ring()
+        poll_many([e.fd()], [POLLIN], mut got, 0)?
+        assert got[0] == POLLIN
+        e.lower()
+        e.lower()
+        poll_many([e.fd()], [POLLIN], mut got, 0)?
+        assert got[0] == 0
+        assert resident_kib() > 500 && resident_kib() < 10_000_000
+
+        let s = Signals.open()?
+        defer Signals.close(move s)
+        assert s.next() is .None
+        let pid = spawn_detached("/bin/true", ["true"], "")?
+        poll_many([s.fd()], [POLLIN], mut got, 2000)?
+        assert got[0] == POLLIN && s.next() == .Some(.Child) && s.next() is .None
+        assert wait_status(pid)? == 0
+    }
+}
+
+test "a watched directory tells what happened, and when it is gone" {
+    provide { LiveDaemon } {
+        let t = std.r#test.TempDir.with_prefix("bw-watch")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.join("apps")?
+        std.sys.Fs.create_dir(dir)?
+        let w = Watch.open()?
+        defer Watch.close(move w)
+        let id = w.add(dir)?
+        assert w.add(dir)? == id && w.changes().len() == 0
+        std.sys.write_text("$dir/a.desktop", "x")?
+        std.sys.Fs.create_dir("$dir/kde")?
+        let seen = w.changes()
+        assert seen.any({ c => c.name == "a.desktop" && c.dir == id && !c.is_dir }) && seen.any({ c => c.name == "kde" && c.is_dir })
+        std.sys.Fs.remove_tree(dir)?
+        assert w.changes().any({ c => c.ended && c.dir == id })
+        let none = t.join("none")?
+        assert try { w.add(none)?; 0 } catch { std.os.Errno { code } => code } == std.os.ENOENT
+        std.sys.write_text(t.join("f")?, "")?
+        let file = t.join("f")?
+        assert try { w.add(file)?; 0 } catch { std.os.Errno { code } => code } == std.os.ENOTDIR
+    }
+}
+
+test "lost changes and broken records are told apart" {
+    let b = std.bytes.Bytes.new()
+    for word in [0xFFFF_FFFFu32, IN_Q_OVERFLOW, 0, 0, 7, 0x100, 0, 4] { b.push_u32_le(word) }
+    b.push_bytes([97, 98, 0, 0])
+    let out: Vec<Change> = []
+    read_changes(b, mut out)
+    assert out == [Change { dir: -1 }, Change { dir: 7, name: "ab" }]
+    // A name that would run past the end.
+    for word in [7u32, 0x100, 0, 400] { b.push_u32_le(word) }
+    out.clear()
+    read_changes(b, mut out)
+    assert out.len() == 2
+}
+
+test "a child reads what it was given, from memory or from a file" {
+    provide { LiveDaemon } {
+        let t = std.r#test.TempDir.with_prefix("bw-input")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // Far more than a pipe would hold with nobody reading.
+        let big = "añejo\n".repeat(50000)
+        let to = t.join("out")?
+        let memory = Input.of_bytes(big)?
+        let pid = try spawn_reading("/bin/sh", ["sh", "-c", "cat > \"$$0\"; ls /proc/self/fd | wc -l > \"$$0.fds\"", to.clone()], memory)
+        memory.close()
+        assert wait_status(pid?)? == 0
+        assert std.sys.Fs.read_text(to)? == big
+        // Its three, and the one `ls` opens.
+        assert std.sys.Fs.read_text("$to.fds")?.trim() == "4"
+        let copy = t.join("copy")?
+        let file = Input.of_file(to)?
+        let again = try spawn_reading("/bin/sh", ["sh", "-c", "cat > \"$$0\"", copy.clone()], file)
+        file.close()
+        assert wait_status(again?)? == 0 && std.sys.Fs.read_text(copy)? == big
+        assert try { Input.of_file(t.path())?.close(); 0 } catch { std.os.Errno { code } => code } == std.os.EISDIR
+        assert self_exe() is .Some(_)
+    }
+}

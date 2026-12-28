@@ -1,0 +1,363 @@
+namespace bloodwalker
+
+/// How many clips are kept. The oldest go first, and pinned ones never.
+pub const MAX_CLIPS: u64 = 500
+/// Longer text is not kept at all: half of it would be worse than none.
+pub const MAX_CLIP_TEXT: u64 = 65536
+pub const MAX_CLIP_IMAGE: u64 = 16777216
+/// More than `MAX_CLIPS` of the longest texts, with every byte escaped.
+const MAX_HISTORY_BYTES: u64 = 75497472
+const CLIPS_HEADER: str = "# bloodwalker clipboard v1"
+const HISTORY_NAME: str = "history.tsv"
+/// The longer side of the small pictures shown beside images.
+const THUMB_SIDE: u32 = 128
+const MAX_CLIP_ID: u64 = 64
+const MAX_MIME: u64 = 128
+
+/// One thing that was copied.
+pub struct Clip {
+    /// Of its content, so that the same thing copied again has the same one.
+    pub id: str
+    pub is_image: bool
+    /// Unix seconds of when it was last copied.
+    pub at: i64
+    pub is_pinned: bool
+    pub mime: str
+    /// The text, or an image's path under the clipboard's directory.
+    pub payload: str
+}
+
+/// What was copied, newest first.
+pub struct ClipStore { pub clips: Vec<Clip> }
+
+/// What became of something offered to the store.
+@derive(Copy, Eq, Show)
+pub enum Kept {
+    Added
+    /// It was there already, and is now the newest.
+    Moved
+    Blank
+    TooLong
+    /// Neither text nor a PNG.
+    Unsupported
+    /// Every place is taken by something pinned.
+    Full
+}
+
+pub fn Kept.message(k: Kept) -> str {
+    match k {
+        .Added => "added"
+        .Moved => "moved to the top"
+        .Blank => "nothing to keep"
+        .TooLong => "too long to keep"
+        .Unsupported => "neither text nor a PNG"
+        .Full => "every place is taken by a pinned clip"
+    }
+}
+
+/// Where the clipboard's history lives, or `.None` without an absolute directory to keep it in.
+pub fn clip_dir(session: Session) -> Option<str> {
+    if session.data_home.starts_with("/") { .Some(std.path.join(session.data_home, "bloodwalker/clipboard")) } else { .None }
+}
+
+pub fn history_path(dir: str) -> str { std.path.join(dir, HISTORY_NAME) }
+
+/// The first 128 bits of the content's SHA-256.
+priv fn content_id(bytes: [u8]) -> str {
+    let sum = std.crypto.sha256(bytes)
+    let out = ""
+    for i in 0..16 { std.text.push_hex_u64(mut out, sum[i].to_u64(), 2) }
+    out
+}
+
+/// A name that is one plain file of ours, whatever a damaged history says.
+priv fn is_plain_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 128 || name.starts_with(".") { return false }
+    let bytes: [u8] = name
+    for b in bytes { if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.') { return false } }
+    true
+}
+
+priv fn is_clip_id(id: str) -> bool { is_plain_name(id) && id.len() <= MAX_CLIP_ID }
+
+/// A media type that can be handed to another program as an argument.
+priv fn is_mime(mime: str) -> bool {
+    if mime.len() == 0 || mime.len() > MAX_MIME || !std.text.is_ascii_alnum(mime.byte(0)) { return false }
+    let bytes: [u8] = mime
+    for b in bytes {
+        if !(std.text.is_ascii_alnum(b) || std.bytes.find_byte("/+-._;=", 0, 7, b) < 7) { return false }
+    }
+    true
+}
+
+priv fn image_name(payload: str) -> Option<str> {
+    if !payload.starts_with("images/") { return .None }
+    let name = payload["images/".len()..].clone()
+    if is_plain_name(name) { .Some(name) } else { .None }
+}
+
+/// Where an image clip's bytes are, and the small picture of it. `.None` for text.
+pub fn Clip.image_path(c: Clip, dir: str) -> Option<str> {
+    if !c.is_image { return .None }
+    let .Some(name) = image_name(c.payload) else { return .None }
+    .Some("$dir/images/$name")
+}
+
+pub fn Clip.thumb_path(c: Clip, dir: str) -> str {
+    match image_name(c.payload) { .Some(name) => "$dir/images/thumbs/$name", .None => "" }
+}
+
+priv fn push_escaped(mut out: str, text: str) {
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let as: str = match text.byte(i) { '\\' => "\\\\", '\t' => "\\t", '\n' => "\\n", '\r' => "\\r", _ => { continue } }
+        out.push(text[from..i])
+        out.push(as)
+        from = i + 1
+    }
+    out.push(text[from..])
+}
+
+/// Undoes `push_escaped`. An escape it never writes stands for the character behind it.
+priv fn unescape_clip(text: str) -> str {
+    if std.bytes.find_byte(text, 0, text.len(), '\\') == text.len() { return text.clone() }
+    let bytes: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] != '\\' || i + 1 == bytes.len() { out.push_byte(bytes[i]); i += 1; continue }
+        out.push_byte(match bytes[i + 1] { 't' => '\t', 'n' => '\n', 'r' => '\r', other => other })
+        i += 2
+    }
+    out.into_str_lossy()
+}
+
+pub fn ClipStore.new() -> ClipStore { ClipStore { clips: [] } }
+
+/// Reads the history. Lines that do not parse are skipped, so a damaged file loses only them.
+pub fn ClipStore.parse(text: str) -> ClipStore {
+    let s = ClipStore.new()
+    let seen: Set<str> = Set.new()
+    for line in text.split("\n") {
+        if line.len() == 0 || line.starts_with("#") || s.clips.len() == MAX_CLIPS { continue }
+        let cells = line.split("\t")
+        if cells.len() != 6 || !is_clip_id(cells[0]) || !is_mime(cells[4]) || seen.contains(cells[0]) { continue }
+        if (cells[1] != "text" && cells[1] != "image") || (cells[3] != "0" && cells[3] != "1") { continue }
+        let at = std.num.parse_i64(cells[2]) catch { std.Malformed { .. } | std.Overflow { .. } => { continue } }
+        let is_image = cells[1] == "image"
+        if is_image && image_name(cells[5]) is .None { continue }
+        let payload = unescape_clip(cells[5])
+        if payload.len() == 0 || payload.len() > MAX_CLIP_TEXT { continue }
+        seen.insert(cells[0].clone())
+        s.clips.push(Clip { id: cells[0].clone(), is_image, at, is_pinned: cells[3] == "1", mime: cells[4].clone(), payload })
+    }
+    s
+}
+
+/// One line for each clip: `id`, kind, unix seconds, pinned, media type and payload.
+pub fn ClipStore.format(s: ClipStore) -> str {
+    let out = CLIPS_HEADER.clone()
+    out.push("\n")
+    for c in s.clips {
+        out.push(c.id)
+        out.push(if c.is_image { "\timage\t" } else { "\ttext\t" })
+        out.push_i64(c.at)
+        out.push(if c.is_pinned { "\t1\t" } else { "\t0\t" })
+        out.push(c.mime)
+        out.push("\t")
+        push_escaped(mut out, c.payload)
+        out.push("\n")
+    }
+    out
+}
+
+pub fn ClipStore.find(s: ClipStore, id: str) -> Option<u64> { s.clips.find_index({ c => c.id == id }) }
+
+/// Puts `clip` first, dropping what it repeats and the oldest that no longer fits. What it takes off
+/// goes to `gone`. A repeated clip stays pinned.
+pub fn ClipStore.put(mut s: ClipStore, move clip: Clip, mut gone: Vec<Clip>) -> Kept {
+    let what = Kept.Added
+    if s.find(clip.id) is .Some(i) {
+        clip.is_pinned = clip.is_pinned || s.clips[i].is_pinned
+        let _ = s.clips.try_remove(i)
+        what = .Moved
+    }
+    if s.clips.len() >= MAX_CLIPS {
+        let oldest = s.clips.len()
+        while oldest > 0 && s.clips[oldest - 1].is_pinned { oldest -= 1 }
+        if oldest == 0 { return .Full }
+        if s.clips.try_remove(oldest - 1) is .Some(old) { gone.push(old) }
+    }
+    let older = std.mem.replace(mut s.clips, [clip])
+    for c in move older { s.clips.push(c) }
+    what
+}
+
+/// Loads the history under `dir`; a missing one is empty.
+pub fn ClipStore.load(dir: str) -> ClipStore needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded(history_path(dir), MAX_HISTORY_BYTES) catch {
+        std.sys.IoError { kind: .NotFound, .. } => { return ClipStore.new() }
+        _ => ?
+    }
+    ClipStore.parse(std.text.from_utf8_lossy(bytes))
+}
+
+/// Replaces `path` in one step with mode 0600.
+priv fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, 0o600)?
+    f.write_all(bytes) catch { e => { f.abort(); fail e } }
+    f.commit_durable(.Stable)?
+}
+
+/// Makes a directory that only its owner may enter, unless it is there.
+priv fn make_private_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let made = try std.sys.Fs.create_dir_mode(path, 0o700)
+    if made is .Err(e) && !(e.kind is .Exists) { fail e }
+}
+
+/// Answers whether the file is gone.
+priv fn forget_file(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.remove(path)).is_ok() }
+
+/// Changes the history with nobody else changing it meanwhile. A history that cannot be read is not
+/// written over. `change` answers whether there is something to save, and adds to its second
+/// argument the clips whose files are to go.
+priv fn change_clips(dir: str, change: |mut ClipStore, mut Vec<Clip>| -> bool from { change }) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(dir) ?? "/")?
+    make_private_dir(dir)?
+    let gone: Vec<Clip> = []
+    std.sys.Fs.with_lock(std.path.join(dir, ".lock"), .Exclusive) {
+        let s = ClipStore.load(dir)?
+        if change(mut s, mut gone) { write_private(history_path(dir), s.format())? }
+    }?
+    // Only once no history names them. One left behind costs space and nothing else.
+    for c in gone {
+        let .Some(path) = c.image_path(dir) else { continue }
+        let _ = forget_file(path)
+        let _ = forget_file(c.thumb_path(dir))
+    }
+}
+
+/// Whether what was copied is kept as text, going by its type or, without one, by itself.
+priv fn is_text_mime(mime: str) -> bool {
+    mime.starts_with("text/") || mime == "UTF8_STRING" || mime == "STRING" || mime == "TEXT"
+}
+
+/// Keeps what was copied at unix time `now`. An empty `mime` is guessed.
+pub fn ingest_clip(dir: str, mime: str, bytes: [u8], now: i64) -> Kept needs { std.sys.Fs } fails { std.sys.IoError } {
+    let is_png = bytes.len() >= 8 && std.bytes.load_u32_be(bytes, 0) == 0x8950_4E47
+    if mime == "image/png" || (mime.len() == 0 && is_png) { return ingest_image(dir, bytes, now)? }
+    if mime.len() > 0 && !is_text_mime(mime) { return .Unsupported }
+    if bytes.len() > MAX_CLIP_TEXT { return .TooLong }
+    let text = std.text.from_utf8(bytes.to_vec()) catch { std.Malformed { .. } => { return .Unsupported } }
+    // Something with NULs in it is not text, whatever it was called.
+    if text.contains("\x00") { return .Unsupported }
+    if text.trim_view().len() == 0 { return .Blank }
+    let clip = Clip { id: content_id(bytes), is_image: false, at: now, is_pinned: false, mime: if is_mime(mime) { mime.clone() } else { "text/plain" }, payload: text }
+    keep_clip(dir, clip)?
+}
+
+priv fn keep_clip(dir: str, clip: Clip) -> Kept needs { std.sys.Fs } fails { std.sys.IoError } {
+    let what = Kept.Full
+    change_clips(dir) { s, gone => what = s.put(clip.clone(), mut gone); what != .Full }?
+    what
+}
+
+priv fn ingest_image(dir: str, bytes: [u8], now: i64) -> Kept needs { std.sys.Fs } fails { std.sys.IoError } {
+    if bytes.len() > MAX_CLIP_IMAGE { return .TooLong }
+    let small: Option<std.bytes.Bytes> = try { .Some(blood_ui.thumbnail_png(bytes, THUMB_SIDE)?) } catch {
+        // Real, but too large to draw small. It can still be copied.
+        blood_ui.PngError.TooLarge | blood_ui.PngError.Unsupported => .None
+        blood_ui.PngError.NotPng | blood_ui.PngError.Malformed => { return .Unsupported }
+    }
+    let id = content_id(bytes)
+    let clip = Clip { id: id.clone(), is_image: true, at: now, is_pinned: false, mime: "image/png", payload: "images/$id.png" }
+    std.sys.Fs.make_dir_all(std.path.parent(dir) ?? "/")?
+    for d in [dir.clone(), "$dir/images", "$dir/images/thumbs"] { make_private_dir(d)? }
+    // First the files, so that the history never names one that is not there.
+    write_private("$dir/images/$id.png", bytes)?
+    if small is .Some(png) { write_private("$dir/images/thumbs/$id.png", png)? }
+    keep_clip(dir, clip)?
+}
+
+/// Pins the clip `id`, or lets it go again. Answers whether it was there.
+pub fn toggle_pin(dir: str, id: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = false
+    change_clips(dir) { s, _ =>
+        if s.find(id) is .Some(i) { s.clips[i].is_pinned = !s.clips[i].is_pinned; found = true }
+        found
+    }?
+    found
+}
+
+/// Forgets the clip `id` and its image. Answers whether it was there.
+pub fn delete_clip(dir: str, id: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = false
+    change_clips(dir) { s, gone =>
+        if s.find(id) is .Some(i) && s.clips.try_remove(i) is .Some(old) { gone.push(old); found = true }
+        found
+    }?
+    found
+}
+
+/// The most of a text that is shown, and searched for beyond the part shown.
+const MAX_CLIP_TITLE: u64 = 200
+const MAX_CLIP_WORDS: u64 = 2048
+
+/// The first `most` bytes of `text`, less the part of a letter they may end in.
+priv fn cut_text(text: str, most: u64) -> view str {
+    if text.len() <= most { return text[0..] }
+    let end = most
+    while end > 0 && text.byte(end) & 0xC0 == 0x80 { end -= 1 }
+    text[0..end]
+}
+
+/// `text` on one line, every run of spaces, breaks and controls as one space.
+priv fn on_one_line(text: str, most: u64) -> str {
+    let out = ""
+    let gap = false
+    for ch in cut_text(text, most * 4).chars() {
+        if ch <= 32 || (ch >= 127 && ch <= 160) { gap = out.len() > 0; continue }
+        if out.len() + 5 > most { out.push("…"); return out }
+        if gap { out.push(" "); gap = false }
+        out.push_char(ch)
+    }
+    out
+}
+
+priv fn show_size(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    if bytes < 1048576 { return "${bytes / 1024} KB" }
+    "${std.text.fmt_f64_fixed(bytes.to_f64() / 1048576.0, 1)} MB"
+}
+
+/// The launcher's entry for clip `i`. It holds a glimpse of the text and not the whole, which is read
+/// again when it is chosen.
+fn ClipStore.text_entry(s: ClipStore, i: u64) -> Entry {
+    let c: view Clip = s.clips[i]
+    let lines = c.payload.trim().split("\n").len()
+    Entry {
+        id: "clip:${c.id}", kind: .Clipboard, title: on_one_line(c.payload, MAX_CLIP_TITLE), subtitle: if lines > 1 { "$lines lines" } else { "" }
+        keywords: on_one_line(c.payload, MAX_CLIP_WORDS), stamp: c.at, is_pinned: c.is_pinned
+        // Newer ones first, however close together.
+        recency: (s.clips.len() - i).to_u32()
+        action: .CopyClip { id: c.id.clone() }
+    }
+}
+
+/// The launcher's entries, newest first. An image whose file is gone has none.
+pub fn ClipStore.entries(s: ClipStore, dir: str) -> Vec<Entry> needs { blood_ipc_sys.Ipc } {
+    let out: Vec<Entry> = []
+    for i in 0..s.clips.len() {
+        let e = s.text_entry(i)
+        if s.clips[i].image_path(dir) is .Some(path) {
+            let st = blood_ipc_sys.stat(path) catch { std.os.Errno { .. } => blood_ipc_sys.FileStat {} }
+            if !st.is_file { continue }
+            e.title = "Image"
+            e.subtitle = "PNG, ${show_size(st.size.to_u64())}"
+            e.keywords = "image picture png"
+            e.icon = s.clips[i].thumb_path(dir)
+        }
+        out.push(e)
+    }
+    out
+}

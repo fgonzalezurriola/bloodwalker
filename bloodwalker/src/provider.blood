@@ -1,15 +1,34 @@
 namespace bloodwalker
 
 @derive(Copy, Eq, Show)
-pub enum ProviderKind { Desktop, T3Thread, NiriWindow }
+pub enum ProviderKind { Desktop, T3Thread, NiriWindow, Calc, Clipboard, System }
 
 /// The kind's bit index in `blood_fff.SearchOptions.kinds`.
-pub fn ProviderKind.index(k: ProviderKind) -> u32 { match k { .Desktop => 0, .T3Thread => 1, .NiriWindow => 2 } }
+pub fn ProviderKind.index(k: ProviderKind) -> u32 {
+    match k { .Desktop => 0, .T3Thread => 1, .NiriWindow => 2, .Calc => 3, .Clipboard => 4, .System => 5 }
+}
 
 pub fn ProviderKind.bit(k: ProviderKind) -> u64 { 1 << k.index().to_u64() }
 
 pub fn ProviderKind.label(k: ProviderKind) -> str {
-    match k { .Desktop => "app", .T3Thread => "t3", .NiriWindow => "window" }
+    match k { .Desktop => "app", .T3Thread => "t3", .NiriWindow => "window", .Calc => "calc", .Clipboard => "clip", .System => "sys" }
+}
+
+/// What the launcher was opened for. Every mode but `All` shows one kind of thing, and reads what is
+/// typed as it stands.
+@derive(Copy, Eq, Show)
+pub enum Mode { All, Apps, T3, Windows, Calc, Clipboard }
+
+const MODES: [(str, Mode); 6] = [("all", .All), ("apps", .Apps), ("t3", .T3), ("windows", .Windows), ("calc", .Calc), ("clipboard", .Clipboard)]
+
+pub fn Mode.parse(name: str) -> Option<Mode> {
+    for m in MODES { if m.0 == name { return .Some(m.1) } }
+    .None
+}
+
+pub fn Mode.name(m: Mode) -> str {
+    for known in MODES { if known.1 == m { return known.0.clone() } }
+    ""
 }
 
 /// What activating an entry does.
@@ -19,6 +38,13 @@ pub enum Action {
     /// Hands a `t3code://` link to T3 Code and brings its window forward.
     OpenThread { url: str }
     FocusWindow { id: u64 }
+    /// Puts `text` on the clipboard.
+    CopyText { text: str }
+    /// Puts back what the clipboard's history has under `id`.
+    CopyClip { id: str }
+    ToggleOverview
+    /// Has the daemon read everything again.
+    Reload
 }
 
 pub struct Entry {
@@ -30,6 +56,11 @@ pub struct Entry {
     pub recency: u32 = 0
     /// The name or the path of a picture, where the provider knows one.
     pub icon: str = ""
+    /// When it came to be, in unix seconds, for entries that tell their age. 0 for others.
+    pub stamp: i64 = 0
+    pub is_pinned: bool = false
+    /// What to ask before acting, for what cannot be undone. Empty for everything else.
+    pub confirm: str = ""
     pub action: Action
 }
 
@@ -46,10 +77,11 @@ pub fn Snapshot.build(move entries: Vec<Entry>, usage: blood_fff.FrecencyStore, 
         blood_fff.IndexItem {
             id: e.id.clone()
             title: e.title.clone()
-            subtitle: e.subtitle.clone()
+            // What a clip says of itself, such as its length, is nothing to search for.
+            subtitle: if e.kind == .Clipboard { "" } else { e.subtitle.clone() }
             keywords: e.keywords.clone()
             kind: e.kind.index()
-            frecency: usage.score_at(e.id, now)
+            frecency: if e.is_pinned { blood_fff.MAX_FRECENCY } else { usage.score_at(e.id, now) }
             recency: e.recency
         } for e in entries
     ]
@@ -58,15 +90,10 @@ pub fn Snapshot.build(move entries: Vec<Entry>, usage: blood_fff.FrecencyStore, 
 
 /// Gives each window the picture of the application it belongs to. Its `app_id` is by convention
 /// the application's desktop-file id, and otherwise often the picture's name.
-pub fn link_window_icons(mut entries: Vec<Entry>) {
+pub fn link_window_icons(apps: Vec<Entry>, mut windows: Vec<Entry>) {
     let icons: Map<str, str> = Map.new()
-    for e in entries {
-        if e.kind == .Desktop && e.icon.len() > 0 { icons.insert(std.text.ascii_lower_str(e.id), e.icon.clone()) }
-    }
-    for e in mut entries {
-        if e.kind != .NiriWindow { continue }
-        e.icon = icons.lookup(std.text.ascii_lower_str("desktop:${e.subtitle}.desktop")) ?? e.subtitle.clone()
-    }
+    for e in apps { if e.icon.len() > 0 { icons.insert(std.text.ascii_lower_str(e.id), e.icon.clone()) } }
+    for w in mut windows { w.icon = icons.lookup(std.text.ascii_lower_str("desktop:${w.subtitle}.desktop")) ?? w.subtitle.clone() }
 }
 
 pub fn Snapshot.find(s: Snapshot, id: str) -> Option<view Entry> {
@@ -76,20 +103,55 @@ pub fn Snapshot.find(s: Snapshot, id: str) -> Option<view Entry> {
     .None
 }
 
+/// Whether to work the text out.
+@derive(Copy, Eq, Show)
+pub enum CalcWish {
+    No
+    /// When it is an expression with something to work out.
+    IfAny
+    Yes
+}
+
 /// Where a typed query goes: which kinds, and the text left to match.
 pub struct Route {
     pub kinds: u64
     pub text: str
+    pub calc: CalcWish = .No
 }
 
-/// Reads the prefix: `$` for windows, `t:` or `@t` for T3 threads, otherwise everything.
-/// `@t` counts only as a whole word, so `@tom` is a plain query.
-pub fn route_query(typed: str) -> Route {
+/// What is found without a prefix. The clipboard is left out: what it holds is private, and shows
+/// only when asked for.
+priv fn plain_kinds() -> u64 { ProviderKind.Desktop.bit() | ProviderKind.T3Thread.bit() | ProviderKind.NiriWindow.bit() | ProviderKind.System.bit() }
+
+/// Reads the prefix: `$` for windows, `t:` or `@t` for T3 threads, `=` for a sum, `:` for the
+/// clipboard, `>` for the system, otherwise everything. `@t` counts only as a whole word, so `@tom`
+/// is a plain query. A mode of its own takes the text as it is.
+pub fn route_query(typed: str, mode: Mode) -> Route {
     let q: view str = typed.trim_start_view()
+    match mode {
+        .All => {}
+        .Apps => return Route { kinds: ProviderKind.Desktop.bit(), text: q.to_owned() }
+        .T3 => return Route { kinds: ProviderKind.T3Thread.bit(), text: q.to_owned() }
+        .Windows => return Route { kinds: ProviderKind.NiriWindow.bit(), text: q.to_owned() }
+        .Clipboard => return Route { kinds: ProviderKind.Clipboard.bit(), text: q.to_owned() }
+        .Calc => return Route { kinds: 0, text: if q.starts_with("=") { q[1..].trim_start() } else { q.to_owned() }, calc: .Yes }
+    }
     if q.starts_with("$$") { return Route { kinds: ProviderKind.NiriWindow.bit(), text: q[1..].trim_start() } }
+    if q.starts_with("=") { return Route { kinds: 0, text: q[1..].trim_start(), calc: .Yes } }
+    if q.starts_with(":") { return Route { kinds: ProviderKind.Clipboard.bit(), text: q[1..].trim_start() } }
+    if q.starts_with(">") { return Route { kinds: ProviderKind.System.bit(), text: q[1..].trim_start() } }
     if q.starts_with("t:") { return Route { kinds: ProviderKind.T3Thread.bit(), text: q[2..].trim_start() } }
     if q == "@t" || q.starts_with("@t ") { return Route { kinds: ProviderKind.T3Thread.bit(), text: q[2..].trim_start() } }
-    Route { kinds: ProviderKind.Desktop.bit() | ProviderKind.T3Thread.bit() | ProviderKind.NiriWindow.bit(), text: q.to_owned() }
+    Route { kinds: plain_kinds(), text: q.to_owned(), calc: .IfAny }
+}
+
+/// How long ago `then` was, in one word or two.
+pub fn show_age(then: i64, now: i64) -> str {
+    let secs = std.num.max(now.saturating_sub(then), 0)
+    if secs < 60 { return "just now" }
+    if secs < 3600 { return "${secs / 60}m ago" }
+    if secs < 86400 { return "${secs / 3600}h ago" }
+    "${secs / 86400}d ago"
 }
 
 /// A coarse age, newer is larger, so recency only separates otherwise equal matches.

@@ -45,7 +45,8 @@ Splitting minimal IPC/OS FFI (`blood_ipc_sys`) from desktop/UI/SQLite FFI (`bloo
 │   ├── csrc/
 │   │   └── bw_ipc.c        # Non-blocking AF_UNIX connect/listen/accept/send/recv (MSG_NOSIGNAL, SOCK_CLOEXEC), flock, lstat, SO_PEERCRED, poll, posix_spawn + SIGCHLD reap, statx/ino
 │   └── src/
-│       └── lib.blood       # Safe Blood extern service & typed wrappers
+│       ├── lib.blood       # `Ipc`: sockets, poll, deadlines, bounded reads, detached launches
+│       └── daemon.blood    # `Resident`: lockfile + owned socket `Server`, `Signals`, `Event`/`Bell`, `Watch`, RSS
 ├── blood_sys/              # Desktop/daemon native boundary (Wayland SCM_RIGHTS/SHM, timerfd/signalfd/inotify, SQLite RO, xkbcommon+compose, FreeType+Fontconfig)
 │   ├── package.blood       # Depends on blood_ipc_sys; links sqlite3, xkbcommon, freetype, fontconfig
 │   ├── csrc/
@@ -59,7 +60,7 @@ Splitting minimal IPC/OS FFI (`blood_ipc_sys`) from desktop/UI/SQLite FFI (`bloo
 │   ├── package.blood
 │   └── src/
 │       ├── wire.blood      # Strict wire validator (8..=65532, 4B align, NUL strings), object registry (client 2..0xfeffffff, server 0xff000000+), full event-signature fd table, non-blocking tx/rx & fd FIFO
-│       ├── protocol.blood  # Version-negotiated interfaces: wl_display, wl_registry, wl_callback, wl_compositor, wl_shm, wl_shm_pool, wl_buffer, wl_surface, zwlr_layer_shell_v1, zwlr_layer_surface_v1, wl_seat, wl_keyboard, wl_pointer, wl_output, wp_fractional_scale_manager_v1, wp_fractional_scale_v1, wp_viewporter, wp_viewport, wp_presentation (optional)
+│       ├── protocol.blood  # Version-negotiated interfaces: wl_display, wl_registry, wl_callback, wl_compositor, wl_shm, wl_shm_pool, wl_buffer, wl_surface, zwlr_layer_shell_v1, zwlr_layer_surface_v1, wl_seat, wl_keyboard, wl_pointer, wl_output, wp_fractional_scale_manager_v1, wp_fractional_scale_v1, wp_viewporter, wp_viewport, wp_presentation (optional), wp_cursor_shape_manager_v1 (optional)
 │       ├── shm.blood       # Explicit-state SHM slots (Free/Rendering/Committed/Retiring), bounded generations/bytes, safe release retirement
 │       ├── client.blood    # Async LayerWindow state machine (Hidden/AwaitConfigure/Mapped/Closing), generation-scoped focus & repeat timerfd
 │       └── wl_tests.blood  # Deterministic socketpair mock compositor tests (fragmented frames, coalesced fds, MSG_CTRUNC, partial sends, delayed delete_id, stale leave, rapid resize)
@@ -72,18 +73,22 @@ Splitting minimal IPC/OS FFI (`blood_ipc_sys`) from desktop/UI/SQLite FFI (`bloo
 │       ├── png.blood       # Pure Blood PNG encoder (std.compress.deflate.deflate_zlib + std.hash.crc32)
 │       └── launcher_ui.blood # Noctalia/Raycast/Walker UI renderer (logical coords -> physical pixels, clamped to configure dims)
 ├── bloodwalker/            # Daemon (bloodwalkerd) + providers + detached executor + CLI/bench/render-png tools
-│   ├── package.blood
+│   ├── package.blood      # Two programs: `bloodwalker.main` (bloodwalker-tool) and `bloodwalker.daemon_main` (bloodwalkerd)
 │   └── src/
-│       ├── main.blood      # Subcommands: daemon, query, exec, render-png, bench
+│       ├── main.blood      # Subcommands: daemon, query, exec, gui, render-png, clip-ingest, bench
 │       ├── provider.blood  # Immutable Snapshot, Item, Action, ProviderKind, prefix routing
 │       ├── desktop.blood   # Full XDG Desktop Entry spec parser (unescape -> Exec quoting -> single-pass field codes, Hidden tombstones, TryExec, Terminal, Path)
 │       ├── t3code.blood    # Worker-owned read-only SQLite WAL loader, PRAGMA data_version + stat invalidation, validated deep-link & cancellable Niri activation
 │       ├── niri.blood      # Non-blocking AF_UNIX Niri IPC client (strict NIRI_SOCKET preference, bounded reads, deadline)
 │       ├── calc.blood      # Pure Blood recursive-descent math evaluator (Hito 3)
-│       ├── clipboard.blood # Bounded cliphist / wl-copy provider with privacy/size limits (Hito 3)
+│       ├── clipboard.blood # Own history (history.tsv + images/), pins, clip-ingest (Hito 3)
 │       ├── system.blood    # System & Niri actions with confirmation for destructive actions (Hito 3)
 │       ├── exec.blood      # Absolute-path posix_spawn(POSIX_SPAWN_SETSID, signal reset, close-from, /dev/null) + SIGCHLD reaping
-│       └── daemon.blood    # Non-blocking single-loop bloodwalkerd + background snapshot worker + lockfile/socket ownership
+│       ├── sources.blood   # Reads the providers, each apart, and builds snapshots
+│       ├── daemon.blood    # Non-blocking single-loop bloodwalkerd, its reader and its launcher task
+│       └── daemon_main/    # `main` of bloodwalkerd
+├── scripts/
+│   └── migrate_elephant.go # Imports Elephant's clipboard and application history (read-only on its side)
 └── bloodwalker_cli/        # Ultra-thin client binary `bloodwalker` (depends ONLY on blood_ipc_sys)
     ├── package.blood
     └── src/
@@ -258,7 +263,14 @@ Splitting minimal IPC/OS FFI (`blood_ipc_sys`) from desktop/UI/SQLite FFI (`bloo
 - **Latency measurement (M12)**:
   - Bind optional `wp_presentation` (`presentation-time`) when advertised to report both **commit latency** and **actual display presentation latency** alongside dropped/discarded frames, clearly distinguishing keystroke processing time (< 8 ms) from 120 Hz scanout (~8.33 ms/frame).
 - **Hito 3 clipboard & system safety (L4)**:
-  - Cap clipboard items (max 200 items, max 64 KiB text per item, skip binary payloads), never execute clipboard text or record it in frecency, bound `cliphist`/`wl-copy` subprocess timeouts, and require an explicit confirmation step (`Enter` again) for destructive system actions (Reboot, Shutdown, Suspend).
+  - bloodwalker keeps the clipboard's history itself, in `$XDG_DATA_HOME/bloodwalker/clipboard/` (0700, files 0600), fed by `wl-paste --watch bloodwalker-tool clip-ingest`. `history.tsv` has one line per clip, newest first: `id`, `text|image`, unix seconds, `0|1` pinned, media type, payload (`\t \n \r \\` escaped, or `images/<id>.png`). `id` is the first 128 bits of the content's SHA-256. At most 500 clips (pinned ones are never dropped for age), 64 KiB of text or 16 MiB of PNG each. Changes hold `flock` on `.lock` and replace the file atomically; `scripts/migrate_elephant.go` follows the same rules.
+  - Clips show only with the `:` prefix or in clipboard mode. Their text is never executed, never recorded in frecency and never passed as an argument: `wl-copy` reads it from its input. A clip marked as sensitive by its owner is not kept.
+  - Reboot, Shutdown and Suspend take a second `Enter`, and nothing but `Enter`: any other key takes the question back. They are left out of frecency too.
+- **Daemon tasks (as built)**:
+  - Three tasks: the main loop (window, IPC, signals, watches), a *reader* (the only one to open the providers' files, coalescing what piled up; it publishes apps, windows and clips before the slower T3 threads) and a *launcher* (starts what was chosen once the window is gone; waiting for T3 Code's window ends when something else is asked for).
+  - Nothing is polled but T3's database: once a minute and at each opening. Watches cover the application directories and the clipboard's.
+  - After each refresh with the window hidden, the next first frame is drawn ahead, so that its glyphs and icons are cached.
+  - Commands: `toggle [mode]`, `open [mode]`, `close`, `reload`, `reload-clip`, `ping`, `stats` (one line of JSON), `quit`; modes `all apps t3 windows calc clipboard`. Answers start with `ok` or `err`, but for `pong` and the JSON.
 
 ---
 

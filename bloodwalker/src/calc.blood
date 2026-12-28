@@ -1,0 +1,293 @@
+namespace bloodwalker
+
+/// Longer input is not read as a sum, and neither is one nested deeper.
+const MAX_CALC_BYTES: u64 = 256
+const MAX_CALC_DEPTH: u64 = 64
+
+/// What the text does not say, or asks for in vain.
+@derive(Copy, Eq, Show)
+pub enum CalcError {
+    /// Not a whole expression.
+    Syntax
+    UnknownName
+    /// The answer is not a number: a division by zero, the root of a negative.
+    Undefined
+    TooLong
+}
+
+pub fn CalcError.message(e: CalcError) -> str {
+    match e {
+        .Syntax => "not a whole expression"
+        .UnknownName => "unknown name"
+        .Undefined => "undefined"
+        .TooLong => "too long"
+    }
+}
+
+/// A result, and whether reaching it took any calculating: a lone number did not.
+@derive(Copy)
+pub struct Sum { pub value: f64, pub is_worked: bool }
+
+/// Reads an expression from left to right:
+///
+///     sum     = term (("+" | "-") term)*
+///     term    = signed (("*" | "/" | "%" | nothing before a name or "(") signed)*
+///     signed  = ("+" | "-") signed | power
+///     power   = postfix ("^" signed)?
+///     postfix = atom "%"*
+///     atom    = number | name | function "(" sum ")" | "(" sum ")"
+///
+/// `%` before an operand is the remainder, and otherwise a hundredth. Added to or taken from
+/// something, a percentage is one of that: `200 + 10%` is 220.
+struct Calc {
+    text: str
+    at: u64 = 0
+    depth: u64 = 0
+    is_worked: bool = false
+    /// The term just read was one percentage and nothing more.
+    is_percent: bool = false
+}
+
+/// Works out `text`. Angles are in radians.
+pub fn evaluate(text: str) -> Sum fails { CalcError } {
+    if text.len() > MAX_CALC_BYTES { fail .TooLong }
+    let c = Calc { text: text.clone() }
+    let value = c.sum()?
+    if c.peek() != 0 { fail .Syntax }
+    if !value.is_finite() { fail .Undefined }
+    Sum { value, is_worked: c.is_worked }
+}
+
+/// The next byte that is not a space, or 0 at the end.
+fn Calc.peek(mut c: Calc) -> u8 {
+    while c.at < c.text.len() && (c.text.byte(c.at) == ' ' || c.text.byte(c.at) == '\t') { c.at += 1 }
+    if c.at < c.text.len() { c.text.byte(c.at) } else { 0 }
+}
+
+/// Takes one of the signs people type for the same thing, and returns the plain one, or 0.
+fn Calc.take_operator(mut c: Calc, among: str) -> u8 {
+    let next = c.peek()
+    if next == 0 { return 0 }
+    let d = std.text.decode_char(c.text, c.at)
+    // ×, · and ÷, and the minus sign that is not a hyphen.
+    let plain: u8 = match d.c { 0xD7 | 0xB7 => '*', 0xF7 => '/', 0x2212 => '-', _ => next }
+    if std.bytes.find_byte(among, 0, among.len(), plain) == among.len() { return 0 }
+    c.at += d.len
+    plain
+}
+
+fn Calc.sum(mut c: Calc) -> f64 fails { CalcError } {
+    c.depth += 1
+    if c.depth > MAX_CALC_DEPTH { fail .TooLong }
+    let total = c.term()?
+    let is_share = c.is_percent
+    loop {
+        let op = c.take_operator("+-")
+        if op == 0 { break }
+        c.is_worked = true
+        let more = c.term()?
+        // `10% + 5%` adds up shares of the same thing.
+        if c.is_percent && !is_share { more *= total }
+        is_share = is_share && c.is_percent
+        total = if op == '+' { total + more } else { total - more }
+    }
+    c.is_percent = false
+    c.depth -= 1
+    total
+}
+
+fn Calc.term(mut c: Calc) -> f64 fails { CalcError } {
+    let value = c.signed()?
+    loop {
+        let op = c.take_operator("*/%")
+        // `2pi` and `3(4 + 5)` leave the sign out.
+        let next = c.peek()
+        if op == 0 && next != '(' && !is_name_byte(next) { return value }
+        c.is_worked = true
+        let by = c.signed()?
+        c.is_percent = false
+        value = match op {
+            '/' => value / by
+            '%' => remainder(value, by)
+            _ => value * by
+        }
+    }
+}
+
+/// Has the sign of `by`, as when counting hours.
+priv fn remainder(value: f64, by: f64) -> f64 {
+    let left = value - by * std.f64.trunc(value / by)
+    if left != 0.0 && (left < 0.0) != (by < 0.0) { left + by } else { left }
+}
+
+fn Calc.signed(mut c: Calc) -> f64 fails { CalcError } {
+    // Not through a deeper call, so that a row of signs costs nothing.
+    let is_negative = false
+    loop {
+        match c.take_operator("+-") {
+            '+' => {}
+            '-' => is_negative = !is_negative
+            _ => break
+        }
+    }
+    let value = c.power()?
+    if is_negative { -value } else { value }
+}
+
+fn Calc.power(mut c: Calc) -> f64 fails { CalcError } {
+    let base = c.postfix()?
+    if c.take_operator("^") == 0 { return base }
+    c.is_worked = true
+    c.depth += 1
+    if c.depth > MAX_CALC_DEPTH { fail .TooLong }
+    let up = c.signed()?
+    c.depth -= 1
+    c.is_percent = false
+    std.f64.pow(base, up)
+}
+
+fn Calc.postfix(mut c: Calc) -> f64 fails { CalcError } {
+    let value = c.atom()?
+    c.is_percent = false
+    while c.peek() == '%' && !c.is_operand_after() {
+        c.at += 1
+        c.is_worked = true
+        c.is_percent = true
+        value /= 100.0
+    }
+    value
+}
+
+/// Whether the `%` here has something after it to divide by.
+fn Calc.is_operand_after(c: Calc) -> bool {
+    let i = c.at + 1
+    while i < c.text.len() && c.text.byte(i) == ' ' { i += 1 }
+    if i >= c.text.len() { return false }
+    let b = c.text.byte(i)
+    is_digit(b) || b == '.' || b == '(' || is_name_byte(b)
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+/// A letter, or the first byte of `π`.
+priv fn is_name_byte(b: u8) -> bool { is_letter(b) || b == 0xCF }
+
+fn Calc.atom(mut c: Calc) -> f64 fails { CalcError } {
+    let next = c.peek()
+    if next == '(' { return c.group()? }
+    if is_digit(next) || next == '.' { return c.number()? }
+    if !is_name_byte(next) { fail .Syntax }
+    let from = c.at
+    if std.text.decode_char(c.text, from).c == 0x3C0 { c.at += 2; return std.f64.PI }
+    while c.at < c.text.len() && is_letter(c.text.byte(c.at)) { c.at += 1 }
+    let name = std.text.ascii_lower_str(c.text[from..c.at].clone())
+    match name {
+        "pi" => return std.f64.PI
+        "e" => return std.f64.E
+        _ => {}
+    }
+    if !FUNCTIONS.any({ f => f == name }) { fail .UnknownName }
+    if c.peek() != '(' { fail .Syntax }
+    c.is_worked = true
+    apply(name, c.group()?)
+}
+
+const FUNCTIONS: [str; 11] = ["sqrt", "sin", "cos", "tan", "ln", "log", "abs", "floor", "ceil", "round", "exp"]
+
+priv fn apply(name: str, x: f64) -> f64 {
+    match name {
+        "sqrt" => std.f64.sqrt(x)
+        "sin" => near(std.f64.sin(x))
+        "cos" => near(std.f64.cos(x))
+        "tan" => if near(std.f64.cos(x)) == 0.0 { std.f64.NAN } else { near(std.f64.tan(x)) }
+        "ln" => if x > 0.0 { std.f64.ln(x) } else { std.f64.NAN }
+        "log" => if x > 0.0 { std.f64.log10(x) } else { std.f64.NAN }
+        "abs" => std.f64.abs(x)
+        "floor" => std.f64.floor(x)
+        "ceil" => std.f64.ceil(x)
+        "round" => std.f64.round(x)
+        _ => std.f64.exp(x)
+    }
+}
+
+/// Pi is not exact, so `sin(pi)` misses 0 by a hair. Nobody asks for the hair.
+priv fn near(x: f64) -> f64 { if std.f64.abs(x) < 1e-15 { 0.0 } else { x } }
+
+fn Calc.group(mut c: Calc) -> f64 fails { CalcError } {
+    c.at += 1
+    let value = c.sum()?
+    if c.peek() != ')' { fail .Syntax }
+    c.at += 1
+    c.is_percent = false
+    value
+}
+
+fn Calc.number(mut c: Calc) -> f64 fails { CalcError } {
+    let from = c.at
+    c.skip_digits()
+    if c.at < c.text.len() && c.text.byte(c.at) == '.' { c.at += 1; c.skip_digits() }
+    if c.text[from..c.at] == "." { fail .Syntax }
+    // `2e3` has an exponent. `2e` and `2e+x` are twice the constant.
+    let back = c.at
+    if c.at < c.text.len() && (c.text.byte(c.at) == 'e' || c.text.byte(c.at) == 'E') {
+        c.at += 1
+        if c.at < c.text.len() && (c.text.byte(c.at) == '+' || c.text.byte(c.at) == '-') { c.at += 1 }
+        let digits = c.at
+        c.skip_digits()
+        if c.at == digits { c.at = back }
+    }
+    let text = c.text[from..c.at].clone()
+    if text.starts_with(".") { text = "0$text" }
+    if text.ends_with(".") { text.push("0") }
+    std.num.parse_f64(text.replace(".e", ".0e").replace(".E", ".0e")) catch { _ => fail .Syntax }
+}
+
+fn Calc.skip_digits(mut c: Calc) { while c.at < c.text.len() && is_digit(c.text.byte(c.at)) { c.at += 1 } }
+
+/// Whole numbers up to here are exact.
+const MAX_WHOLE: f64 = 1000000000000000.0
+
+/// `x` as people write it: whole numbers without a point, others to twelve significant digits with
+/// no zeros at the end. It reads back as an expression.
+pub fn show_number(x: f64) -> str {
+    if x == 0.0 { return "0" }
+    let size = std.f64.abs(x)
+    if size < MAX_WHOLE && std.f64.trunc(x) == x { return "${x.to_i64()}" }
+    if size >= MAX_WHOLE || size < 0.000001 { return show_scientific(x) }
+    // As many places as leave twelve digits in all.
+    let before = std.f64.floor(std.f64.log10(size)).to_i64() + 1
+    trim_zeros(std.text.fmt_f64_fixed(x, std.num.clamp(12 - before, 0, 17).to_u64()))
+}
+
+priv fn show_scientific(x: f64) -> str {
+    let up = std.f64.floor(std.f64.log10(std.f64.abs(x))).to_i64()
+    // In two steps, since the smallest numbers need a power of ten there is none for.
+    let half = up / 2
+    let part = trim_zeros(std.text.fmt_f64_fixed(x / std.f64.pow(10.0, half.to_f64()) / std.f64.pow(10.0, (up - half).to_f64()), 11))
+    // Rounding may have brought it up to the next power.
+    if part == "10" { "1e${up + 1}" } else if part == "-10" { "-1e${up + 1}" } else { "${part}e$up" }
+}
+
+priv fn trim_zeros(text: str) -> str {
+    if !text.contains(".") { return text.clone() }
+    let end = text.len()
+    while text.byte(end - 1) == '0' { end -= 1 }
+    if text.byte(end - 1) == '.' { end -= 1 }
+    let kept = text[0..end].clone()
+    if kept == "-0" { "0" } else { kept }
+}
+
+/// The entry that holds the answer to `text`. Without `is_asked`, only when there was something to
+/// work out, so that a year or a name is left alone.
+pub fn calc_entry(text: str, is_asked: bool) -> Option<Entry> {
+    let sum = evaluate(text) catch { CalcError.Syntax | CalcError.UnknownName | CalcError.Undefined | CalcError.TooLong => { return .None } }
+    if !is_asked && !sum.is_worked { return .None }
+    let answer = show_number(sum.value)
+    .Some(Entry { id: "calc:answer", kind: .Calc, title: answer.clone(), subtitle: "${text.trim()} =", action: .CopyText { text: answer } })
+}
+
+/// Why there is no answer to `text`, for someone who asked for one.
+pub fn calc_problem(text: str) -> str {
+    let done = try evaluate(text)
+    if done is .Err(why) { "No answer: ${why.message()}" } else { "" }
+}

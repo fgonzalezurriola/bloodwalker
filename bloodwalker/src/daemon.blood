@@ -1,0 +1,572 @@
+namespace bloodwalker
+
+/// Something for the reader, the only task that touches the providers' files once the daemon runs.
+enum Ask {
+    Refresh { kinds: u64 }
+    /// Counts a use of the entry.
+    Used { entry: Entry }
+    Pin { id: str }
+    Delete { id: str }
+}
+
+/// What the reader came back with. `snapshot` replaces the one before.
+struct News {
+    snapshot: Snapshot
+    counts: Counts
+    app_dirs: Vec<str>
+    niri_socket: str
+    /// Why a clip could not be changed. Empty when nothing went wrong.
+    problem: str
+    took_ns: u64
+}
+
+/// Something chosen, to be carried out once the window is gone. `turn` tells it from later ones.
+struct Job { action: Prepared, entry: Entry, niri_socket: str, turn: u64 }
+
+priv fn log(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("bloodwalkerd: ${printable(text)}") }
+
+/// Reads what is asked for until `asks` closes. Requests that piled up meanwhile are done as one.
+priv fn run_reader(session: Session, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>, bell: blood_ipc_sys.Bell)
+    needs { blood_ipc_sys.Ipc, blood_ipc_sys.Resident, blood_sys.Sqlite, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let s = Sources.lasting(session)
+    defer Sources.close(move s)
+    let told: Set<str> = Set.new()
+    loop {
+        let ask = asks.recv() catch { std.sync.ChannelClosed {} => { return } }
+        let kinds: u64 = 0
+        let problem = ""
+        do_ask(ask, session, mut kinds, mut problem)
+        while asks.try_recv() is .Ok(more) { do_ask(more, session, mut kinds, mut problem) }
+        // Threads take the longest, and the others need not wait for them.
+        let threads = kinds & ProviderKind.T3Thread.bit()
+        for part in [kinds & ~threads, threads] {
+            if part == 0 && kinds != 0 { continue }
+            let began = std.perf.now_ns()
+            for n in s.refresh(part) {
+                // Once is enough for what stays wrong.
+                if !told.contains(n) { log(n); told.insert(n.clone()) }
+            }
+            let got = News {
+                snapshot: s.snapshot(), counts: s.counts(), app_dirs: s.app_dirs(), niri_socket: s.niri_socket(), problem: std.mem.take(mut problem)
+                took_ns: std.perf.now_ns() - began
+            }
+            if news.try_send(got).is_err() { return }
+            bell.ring()
+            if kinds == 0 { break }
+        }
+    }
+}
+
+/// Does what an ask changes at once, and adds what has to be read again to `kinds`.
+priv fn do_ask(ask: Ask, session: Session, mut kinds: u64, mut problem: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    match ask {
+        .Refresh { kinds: more } => { kinds = kinds | more; return }
+        .Used { entry } => { if record_use(entry, session) is .Some(why) { log(why) }; return }
+        _ => {}
+    }
+    kinds = kinds | ProviderKind.Clipboard.bit()
+    let .Some(dir) = clip_dir(session) else { return }
+    try {
+        match ask {
+            .Pin { id } => { let _ = toggle_pin(dir, id)? }
+            .Delete { id } => { let _ = delete_clip(dir, id)? }
+            _ => {}
+        }
+    } catch { std.sys.IoError { kind, path } => { problem = "$path: ${kind.message()}"; log(problem) } }
+}
+
+/// Carries out what was chosen until `jobs` closes. Waiting for a window ends when `turn` moves on.
+priv fn run_jobs(session: Session, jobs: std.sync.Channel<Job>, asks: std.sync.Channel<Ask>, turn: std.sync.Atomic<u64>)
+    needs { blood_ipc_sys.Ipc, std.sys.Clock, std.sys.Stdio } {
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed {} => { return } }
+        let here = Session { niri_socket: job.niri_socket.clone(), ..session.clone() }
+        let done = try job.action.carry_out(job.entry.title, here, { => turn.load(.Acquire) != job.turn })
+        match done {
+            // Closed only when the daemon is on its way out.
+            .Ok(_) => { let _ = asks.try_send(.Used { entry: job.entry.clone() }) }
+            .Err(why) => log("${job.entry.id}: ${why.message()}")
+        }
+    }
+}
+
+/// Times worth knowing, in nanoseconds. 0 for what has not happened yet.
+struct Meter {
+    opens: u64 = 0
+    /// From being asked for the window to its first frame being handed over, and to its light.
+    open_commit: u64 = 0
+    open_present: u64 = 0
+    keys: u64 = 0
+    /// From a key's arrival to the frame that shows what it did.
+    key_commit: u64 = 0
+    key_commit_sum: u64 = 0
+    /// Of that, searching and drawing. The rest is waiting for the screen to take the last frame.
+    key_work: u64 = 0
+    key_work_sum: u64 = 0
+    /// The first key that no frame shows yet, and the work done for it so far.
+    waiting_since: u64 = 0
+    waiting_work: u64 = 0
+    refresh: u64 = 0
+}
+
+/// How long after a change in a watched directory to look at it. Installing something writes many files.
+const SETTLE_MS: u64 = 150
+/// How often to look for new threads while nobody asks, and how many times out of so many to look at
+/// everything, for what no watch tells about.
+const IDLE_MS: u64 = 60000
+const FULL_EVERY: u64 = 10
+const FIRST_RETRY_MS: u64 = 100
+const LAST_RETRY_MS: u64 = 10000
+const CONNECT_MS: u64 = 100
+/// A window asked for while there was no compositor comes up if one is there this soon.
+const WANTED_MS: u64 = 3000
+
+/// How long the other tasks may take for what they were last asked, on a machine with one processor.
+const BUSY_MS: u64 = 5000
+
+/// What the main loop says to the other tasks.
+@derive(Copy)
+struct Lines { asks: view std.sync.Channel<Ask>, jobs: view std.sync.Channel<Job>, turn: view std.sync.Atomic<u64> }
+
+bundle Seat = { blood_ipc_sys.Ipc, blood_ipc_sys.Resident, blood_sys.Font, blood_sys.WlOs, blood_sys.Xkb, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+
+/// Everything the main loop keeps. Nothing it does waits, but for connecting to the compositor.
+linear struct Stage {
+    window: blood_wayland.LayerWindow
+    renderer: blood_ui.Renderer
+    server: blood_ipc_sys.Server
+    watch: blood_ipc_sys.Watch
+    session: Session
+    t3_bin: str
+    launcher: Launcher
+    layout: blood_ui.Layout
+    /// The size of the last window, to draw ahead for the next.
+    size: blood_wayland.FrameSize
+    counts: Counts
+    meter: Meter
+    has_news: bool
+    /// A window was asked for that cannot be shown yet. It is still wanted until then.
+    wanted: Option<blood_ipc_sys.Deadline>
+    /// Chosen, and waiting for the window to be gone, though no longer than this.
+    job: Option<Job>
+    job_limit: blood_ipc_sys.Deadline
+    turn: u64
+    /// When to try the compositor again: it is not there, or has not said what it has.
+    retry: Option<blood_ipc_sys.Deadline>
+    retry_ms: u64
+    /// Kinds that a watch says have changed, and when to read them.
+    dirty: u64
+    settle: blood_ipc_sys.Deadline
+    idle: blood_ipc_sys.Deadline
+    idle_rounds: u64
+    /// The watched directories of applications.
+    app_watches: Vec<(str, i32)>
+    clip_watch: i32
+    busy: blood_ipc_sys.Deadline
+    began_ns: u64
+    is_over: bool
+}
+
+fn Stage.open(session: Session, t3_bin: str) -> Stage needs { Seat } fails { DaemonError } {
+    if session.wayland_socket.len() == 0 { fail DaemonError { why: "no wayland session (WAYLAND_DISPLAY is not set)" } }
+    let server = blood_ipc_sys.Server.open(session.runtime_dir) catch { e => fail DaemonError { why: e.message() } }
+    errdefer blood_ipc_sys.Server.close(move server)
+    let watch = blood_ipc_sys.Watch.open() catch { e => fail DaemonError { why: "inotify: ${e.message()}" } }
+    errdefer blood_ipc_sys.Watch.close(move watch)
+    let renderer = open_renderer(session) catch { e => fail DaemonError { why: e.why.clone() } }
+    errdefer blood_ui.Renderer.close(move renderer)
+    let window = blood_wayland.LayerWindow.offline(blood_wayland.WindowOptions {}) catch { e => fail DaemonError { why: e.message() } }
+    let w = blood_wayland.DEFAULT_W
+    let h = blood_wayland.DEFAULT_H
+    let now = blood_ipc_sys.Deadline.after_ms(0)
+    Stage {
+        window, renderer, server, watch, session: session.clone(), t3_bin: t3_bin.clone()
+        launcher: Launcher.new(Snapshot.build(system_entries(), blood_fff.FrecencyStore.new(), 0), "", .All, unix_now())
+        layout: blood_ui.Layout.compute(w, h, 120), size: blood_wayland.FrameSize { w, h, logical_w: w, logical_h: h, scale_120: 120 }
+        counts: Counts {}, meter: Meter {}, has_news: false, wanted: .None, job: .None, job_limit: now, turn: 0
+        retry: .Some(now), retry_ms: FIRST_RETRY_MS, dirty: 0, settle: now
+        idle: blood_ipc_sys.Deadline.after_ms(IDLE_MS), idle_rounds: 0
+        app_watches: [], clip_watch: -1, busy: now, began_ns: std.perf.now_ns(), is_over: false
+    }
+}
+
+fn Stage.close(move s: Stage) needs { Seat } {
+    let Stage { window, renderer, server, watch, .. } = move s
+    // First the socket, so that whoever asks next finds nobody rather than silence.
+    server.close()
+    watch.close()
+    window.close()
+    renderer.close()
+}
+
+fn Stage.is_visible(s: Stage) -> bool { s.wanted is .Some(_) || s.window.phase() is .AwaitConfigure | .Mapped }
+
+fn Stage.ask(mut s: Stage, lines: Lines, move ask: Ask) {
+    s.busy = blood_ipc_sys.Deadline.after_ms(BUSY_MS)
+    let _ = lines.asks.try_send(ask)
+}
+
+priv fn set_turn(turn: std.sync.Atomic<u64>, to: u64) { turn.store(to, .Release) }
+
+/// Ends whatever still waits for an earlier choice to take effect.
+fn Stage.next_turn(mut s: Stage, lines: Lines) {
+    s.turn += 1
+    set_turn(lines.turn, s.turn)
+}
+
+/// The connection is over, and with it the window.
+fn Stage.lose(mut s: Stage, why: blood_wayland.WireError) needs { Seat } {
+    log("wayland: ${why.message()}")
+    s.meter.waiting_since = 0
+    s.wait_longer()
+}
+
+fn Stage.wait_longer(mut s: Stage) {
+    s.retry = .Some(blood_ipc_sys.Deadline.after_ms(s.retry_ms))
+    s.retry_ms = std.num.min(s.retry_ms * 2, LAST_RETRY_MS)
+}
+
+/// Tries the compositor. It has until the next try to say what it has.
+fn Stage.connect(mut s: Stage) needs { Seat } {
+    let tried = try s.window.reconnect(s.session.wayland_socket, blood_ipc_sys.Deadline.after_ms(CONNECT_MS))
+    // Told once, not on every try.
+    if tried is .Err(why) && s.retry_ms == FIRST_RETRY_MS { log("wayland: ${why.message()}") }
+    s.wait_longer()
+    if tried is .Ok(_) { s.retry = .Some(blood_ipc_sys.Deadline.after_ms(std.num.max(s.retry_ms, READY_MS))) }
+}
+
+/// Opens the launcher for `mode`, over whatever it was at, and answers.
+fn Stage.show(mut s: Stage, mode: Mode, lines: Lines) -> str needs { Seat } {
+    let was_visible = s.is_visible()
+    if was_visible && s.launcher.mode == mode { return "ok open" }
+    if !s.window.is_connected() {
+        s.connect()
+        if !s.window.is_connected() { return "err there is no compositor to show a window" }
+    }
+    s.send_job(lines)
+    s.next_turn(lines)
+    s.launcher.reset(mode, unix_now())
+    s.ask(lines, .Refresh { kinds: ProviderKind.NiriWindow.bit() | ProviderKind.T3Thread.bit() })
+    if was_visible { s.window.request_frame(); return "ok open" }
+    s.wanted = .Some(blood_ipc_sys.Deadline.after_ms(WANTED_MS))
+    if s.show_wanted() is .Some(why) { "err $why" } else { "ok open" }
+}
+
+/// Shows the window that is wanted, if it can be by now. Returns why it never will.
+fn Stage.show_wanted(mut s: Stage) -> Option<str> needs { Seat } {
+    let .Some(until) = s.wanted else { return .None }
+    if !s.has_news || !s.window.is_ready() {
+        if until.left_ms() == 0 { s.wanted = .None; return .Some("the compositor did not answer") }
+        return .None
+    }
+    s.wanted = .None
+    s.window.show() catch { why => { s.lose(why); return .Some(why.message()) } }
+    s.meter.opens += 1
+    .None
+}
+
+fn Stage.hide(mut s: Stage) needs { Seat } {
+    s.wanted = .None
+    s.meter.waiting_since = 0
+    s.window.hide() catch { why => s.lose(why) }
+}
+
+/// Hands over what was chosen, now that the window is gone.
+fn Stage.send_job(mut s: Stage, lines: Lines) {
+    let .Some(job) = std.mem.take(mut s.job) else { return }
+    s.busy = blood_ipc_sys.Deadline.after_ms(BUSY_MS)
+    let _ = lines.jobs.try_send(job)
+}
+
+/// Has everything read again, and looks for pictures that were missing.
+fn Stage.reload(mut s: Stage, lines: Lines) {
+    s.renderer.icons.forget_missing()
+    s.ask(lines, .Refresh { kinds: ALL_KINDS })
+}
+
+/// Hides the window and has the entry's action follow. The compositor gives the focus back when the
+/// window goes. Only then can what starts next take it.
+fn Stage.choose(mut s: Stage, outcome: Outcome, lines: Lines) needs { Seat } {
+    let .Some(entry) = s.launcher.chosen(outcome) else { return }
+    let action = prepare(entry, s.t3_bin, s.session) catch {
+        // Still up: the user can read why and choose again.
+        why => { s.launcher.problem = why.message(); s.window.request_frame(); return }
+    }
+    s.hide()
+    if action is .Reload { s.reload(lines); return }
+    s.next_turn(lines)
+    s.job = .Some(Job { action, entry, niri_socket: s.session.niri_socket.clone(), turn: s.turn })
+    s.job_limit = blood_ipc_sys.Deadline.after_ms(HIDDEN_MS)
+}
+
+/// Does what an event in the window asks for. `at` is when it came in.
+fn Stage.take_event(mut s: Stage, e: blood_wayland.WindowEvent, at: u64, lines: Lines) needs { Seat } {
+    let began = std.perf.now_ns()
+    let .Some(outcome) = s.launcher.on_event(s.layout, e) else { s.meter.waiting_since = 0; return }
+    match outcome {
+        .Idle => return
+        .Redraw => {}
+        .Cut => s.window.reset_compose()
+        .Close => { s.hide(); return }
+        .Open { .. } | .OpenAnswer => { s.choose(outcome, lines); return }
+        .Pin { entry } => if s.clip_at(entry) is .Some(id) { s.ask(lines, .Pin { id }) }
+        .Delete { entry } => if s.clip_at(entry) is .Some(id) { s.ask(lines, .Delete { id }) }
+    }
+    s.window.request_frame()
+    if e is .Key(_) {
+        if s.meter.waiting_since == 0 { s.meter.waiting_since = at; s.meter.waiting_work = 0 }
+        s.meter.waiting_work += std.perf.now_ns() - began
+    }
+}
+
+fn Stage.clip_at(s: Stage, entry: u64) -> Option<str> { if s.launcher.snapshot.entries[entry].action is .CopyClip { id } { .Some(id.clone()) } else { .None } }
+
+/// Draws if it is time to.
+fn Stage.draw(mut s: Stage) needs { Seat } {
+    if !s.window.is_frame_due() { return }
+    let began = std.perf.now_ns()
+    let shown = draw_window(mut s.window, mut s.renderer, mut s.launcher, mut s.layout) catch { why => { s.lose(why); return } }
+    if !shown { return }
+    let now = std.perf.now_ns()
+    s.size = s.window.frame_size()
+    if s.meter.waiting_since == 0 { return }
+    s.meter.keys += 1
+    s.meter.key_commit = now - s.meter.waiting_since
+    s.meter.key_commit_sum += s.meter.key_commit
+    s.meter.key_work = s.meter.waiting_work + now - began
+    s.meter.key_work_sum += s.meter.key_work
+    s.meter.waiting_since = 0
+}
+
+/// Draws what the next window will start with, so that its letters and pictures are ready.
+fn Stage.draw_ahead(mut s: Stage) needs { Seat } {
+    let modes: [Mode] = if s.counts.clips > 0 { [.Clipboard, .All] } else { [.All] }
+    for mode in modes {
+        s.launcher.reset(mode, unix_now())
+        s.launcher.set_visible(s.layout.visible)
+        let _ = s.renderer.draw(s.launcher.view(), s.size.logical_w, s.size.logical_h, s.size.scale_120)
+    }
+}
+
+fn Stage.take_news(mut s: Stage, move n: News, lines: Lines) needs { Seat } {
+    s.counts = n.counts
+    s.meter.refresh = n.took_ns
+    s.session.niri_socket = n.niri_socket.clone()
+    s.has_news = true
+    s.watch_apps(n.app_dirs, lines)
+    s.watch_clips()
+    let News { snapshot, problem, .. } = move n
+    s.launcher.replace(snapshot, unix_now())
+    if s.is_visible() {
+        if problem.len() > 0 { s.launcher.problem = problem }
+        s.window.request_frame()
+    } else if s.job is .None { s.draw_ahead() }
+}
+
+/// Watches `dirs`, and none of those before that are not among them.
+fn Stage.watch_apps(mut s: Stage, dirs: Vec<str>, lines: Lines) needs { Seat } {
+    let kept: Vec<(str, i32)> = []
+    for old in s.app_watches { if dirs.contains(old.0) { kept.push((old.0.clone(), old.1)) } else { s.watch.remove(old.1) } }
+    let is_new = false
+    for d in dirs {
+        if kept.any({ k => k.0 == d }) { continue }
+        let id = s.watch.add(d) catch { std.os.Errno { .. } => { continue } }
+        kept.push((d.clone(), id))
+        is_new = true
+    }
+    s.app_watches = kept
+    // What changed between the reading and the watching went unseen.
+    if is_new { s.mark(ProviderKind.Desktop.bit()) }
+}
+
+/// The directory comes to be with the first clip.
+fn Stage.watch_clips(mut s: Stage) needs { Seat } {
+    if s.clip_watch >= 0 { return }
+    let .Some(dir) = clip_dir(s.session) else { return }
+    s.clip_watch = s.watch.add(dir) catch { std.os.Errno { .. } => { return } }
+    s.mark(ProviderKind.Clipboard.bit())
+}
+
+/// Has `kinds` read again once things have settled.
+fn Stage.mark(mut s: Stage, kinds: u64) {
+    if s.dirty == 0 { s.settle = blood_ipc_sys.Deadline.after_ms(SETTLE_MS) }
+    s.dirty = s.dirty | kinds
+}
+
+fn Stage.take_changes(mut s: Stage) needs { Seat } {
+    for c in s.watch.changes() {
+        if c.dir == -1 { s.mark(ALL_KINDS); continue }
+        if c.dir == s.clip_watch {
+            if c.ended { s.clip_watch = -1 }
+            if c.ended || c.name == HISTORY_NAME { s.mark(ProviderKind.Clipboard.bit()) }
+            continue
+        }
+        // Subdirectories have applications of their own.
+        if c.ended || c.is_dir || c.name.ends_with(".desktop") { s.mark(ProviderKind.Desktop.bit()) }
+        if c.ended { s.app_watches.retain({ w => w.1 != c.dir }) }
+    }
+}
+
+/// Carries out one command and returns the answer.
+fn Stage.obey(mut s: Stage, line: str, lines: Lines) -> str needs { Seat } {
+    let words = [w.clone() for w in line.trim().split(" ") if w.len() > 0]
+    if words.len() == 0 { return "err no command" }
+    let command = words[0].clone()
+    let mode: Mode = .All
+    if command == "open" || command == "toggle" {
+        if words.len() > 2 { return "err $command takes one mode" }
+        if words.len() == 2 {
+            let .Some(m) = Mode.parse(words[1]) else { return "err unknown mode" }
+            mode = m
+        }
+    } else if words.len() > 1 { return "err $command takes nothing" }
+    match command {
+        "toggle" => {
+            if !s.is_visible() || s.launcher.mode != mode { return s.show(mode, lines) }
+            s.hide()
+            "ok closed"
+        }
+        "open" => s.show(mode, lines)
+        "close" => { s.hide(); "ok closed" }
+        "reload" => { s.reload(lines); "ok" }
+        "reload-clip" => { s.ask(lines, .Refresh { kinds: ProviderKind.Clipboard.bit() }); "ok" }
+        "ping" => "pong"
+        "stats" => s.stats()
+        "quit" => { s.is_over = true; "ok" }
+        _ => "err unknown command"
+    }
+}
+
+priv fn ms(ns: u64) -> str { std.text.fmt_f64_fixed(ns.to_f64() / 1_000_000.0, 3) }
+priv fn mean(sum: u64, n: u64) -> u64 { if n == 0 { 0 } else { sum / n } }
+
+/// One line of JSON. Times are in milliseconds, and 0 while there is none.
+fn Stage.stats(mut s: Stage) -> str needs { Seat } {
+    s.note_opening()
+    let m: view Meter = s.meter
+    let c = s.counts
+    let p = s.window.stats()
+    let out = "{\"visible\":${s.is_visible()},\"mode\":\"${s.launcher.mode.name()}\",\"connected\":${s.window.is_ready()}"
+    out.push(",\"uptime_s\":${(std.perf.now_ns() - s.began_ns) / 1_000_000_000},\"rss_kib\":${blood_ipc_sys.resident_kib()}")
+    out.push(",\"opens\":${m.opens},\"open_commit_ms\":${ms(m.open_commit)},\"open_present_ms\":${ms(m.open_present)}")
+    out.push(",\"keys\":${m.keys},\"key_commit_ms\":${ms(m.key_commit)},\"key_commit_avg_ms\":${ms(mean(m.key_commit_sum, m.keys))}")
+    out.push(",\"key_work_ms\":${ms(m.key_work)},\"key_work_avg_ms\":${ms(mean(m.key_work_sum, m.keys))}")
+    out.push(",\"frames\":${p.committed},\"presented\":${p.presented},\"discarded\":${p.discarded},\"refresh_ms\":${ms(m.refresh)}")
+    out.push(",\"entries\":{\"apps\":${c.apps},\"t3\":${c.threads},\"windows\":${c.windows},\"clipboard\":${c.clips},\"system\":${c.system}}}")
+    out
+}
+
+/// Keeps how the last opening went, which the window forgets with the next.
+fn Stage.note_opening(mut s: Stage) {
+    let o = s.window.opening()
+    if o.committed_ns != 0 { s.meter.open_commit = o.committed_ns - o.asked_ns }
+    if o.presented_ns != 0 { s.meter.open_present = o.presented_ns.saturating_sub(o.asked_ns) }
+}
+
+/// Does what is due by the clock, or has become possible.
+fn Stage.catch_up(mut s: Stage, lines: Lines) needs { Seat } {
+    if s.window.is_ready() { s.retry = .None; s.retry_ms = FIRST_RETRY_MS }
+    if s.retry is .Some(at) && at.left_ms() == 0 { s.connect() }
+    if s.show_wanted() is .Some(why) { log(why) }
+    if s.job is .Some(_) && (s.window.phase() == .Hidden || s.job_limit.left_ms() == 0) { s.send_job(lines) }
+    if s.dirty != 0 && s.settle.left_ms() == 0 {
+        if s.dirty & ProviderKind.Desktop.bit() != 0 { s.renderer.icons.forget_missing() }
+        let kinds = std.mem.replace(mut s.dirty, 0)
+        s.ask(lines, .Refresh { kinds })
+    }
+    if s.idle.left_ms() == 0 {
+        s.idle = blood_ipc_sys.Deadline.after_ms(IDLE_MS)
+        s.idle_rounds += 1
+        let kinds = if s.idle_rounds % FULL_EVERY == 0 { ALL_KINDS } else { ProviderKind.T3Thread.bit() | ProviderKind.NiriWindow.bit() }
+        s.ask(lines, .Refresh { kinds })
+    }
+    s.note_opening()
+}
+
+/// How long the next poll may take: until the first thing that the clock decides.
+fn Stage.timeout_ms(s: Stage) -> i32 {
+    let least = s.idle.left_ms()
+    for left in [s.window.timeout_ms(), s.server.timeout_ms()] { if left >= 0 && left < least { least = left } }
+    if s.retry is .Some(at) { least = std.num.min(least, at.left_ms()) }
+    if s.wanted is .Some(at) { least = std.num.min(least, at.left_ms()) }
+    if s.job is .Some(_) { least = std.num.min(least, s.job_limit.left_ms()) }
+    if s.dirty != 0 { least = std.num.min(least, s.settle.left_ms()) }
+    least
+}
+
+/// The main loop. `is_alone` when the other tasks run only while this one lets them.
+fn Stage.run(mut s: Stage, signals: blood_ipc_sys.Signals, wake: blood_ipc_sys.Event, news: std.sync.Channel<News>, lines: Lines, is_alone: bool)
+    needs { Seat } fails { std.os.Errno } {
+    let fds: Vec<i32> = []
+    let events: Vec<i32> = []
+    let came: Vec<blood_wayland.WindowEvent> = []
+    let requests: Vec<blood_ipc_sys.Request> = []
+    while !s.is_over {
+        s.draw()
+        s.catch_up(lines)
+        fds.clear()
+        events.clear()
+        for fd in [signals.fd(), s.watch.fd(), wake.fd()] { fds.push(fd); events.push(blood_ipc_sys.POLLIN) }
+        s.window.interest(mut fds, mut events)
+        s.server.interest(mut fds, mut events)
+        let got: Vec<i32> = Vec.filled(fds.len(), 0)
+        let must_yield = is_alone && s.busy.left_ms() > 0
+        blood_ipc_sys.poll_many(fds, events, mut got, if must_yield { 0 } else { s.timeout_ms() })?
+        let at = std.perf.now_ns()
+        while signals.next() is .Some(signal) {
+            match signal {
+                .Stop => s.is_over = true
+                .Child => { while (blood_ipc_sys.reap() catch { std.os.Errno { .. } => .None }) is .Some(_) {} }
+            }
+        }
+        if s.window.is_connected() {
+            came.clear()
+            s.window.on_poll(got[3], mut came) catch { why => s.lose(why) }
+            for e in came { s.take_event(e, at, lines) }
+        }
+        requests.clear()
+        s.server.serve(mut requests)
+        for r in requests { let answer = s.obey(r.line, lines); s.server.reply(r.client, answer) }
+        if got[1] != 0 { s.take_changes() }
+        wake.lower()
+        while news.try_recv() is .Ok(n) { s.take_news(n, lines) }
+        if must_yield && news.recv_timeout(2_000_000) is .Ok(n) { s.take_news(n, lines) }
+    }
+}
+
+pub struct DaemonError { pub why: str }
+
+pub fn DaemonError.message(e: DaemonError) -> str { e.why.clone() }
+
+/// Keeps the launcher ready until it is told to quit. `signals` must be older than every thread.
+pub fn run_daemon(session: Session, t3_bin: str, signals: blood_ipc_sys.Signals) needs { Seat, blood_sys.Sqlite, std.tasks.Tasks } fails { DaemonError } {
+    let s = Stage.open(session, t3_bin)?
+    defer Stage.close(move s)
+    let wake = blood_ipc_sys.Event.open() catch { e => fail DaemonError { why: "eventfd: ${e.message()}" } }
+    defer blood_ipc_sys.Event.close(move wake)
+    let asks = std.sync.Channel.unbounded<Ask>()
+    let news = std.sync.Channel.unbounded<News>()
+    let jobs = std.sync.Channel.unbounded<Job>()
+    let turn = std.sync.Atomic.new(0u64)
+    let ran: Result<(), std.os.Errno> = .Ok(())
+    scope {
+        let bell = wake.bell()
+        let reader = fork { run_reader(session, asks, news, bell) }
+        let worker = fork { run_jobs(session, jobs, asks, turn) }
+        let lines = Lines { asks, jobs, turn }
+        s.ask(lines, .Refresh { kinds: ALL_KINDS })
+        ran = try s.run(signals, wake, news, lines, std.tasks.Tasks.width() == 1)
+        // The last choice is not lost, though nothing waits for its window.
+        s.send_job(lines)
+        s.next_turn(lines)
+        jobs.close()
+        std.tasks.Task.join_ok(move worker)
+        asks.close()
+        std.tasks.Task.join_ok(move reader)
+    }
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move news)
+    std.sync.Channel.release(move jobs)
+    let _ = std.sync.Atomic.into_inner(move turn)
+    if ran is .Err(e) { fail DaemonError { why: "poll: ${e.message()}" } }
+}

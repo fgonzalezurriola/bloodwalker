@@ -319,3 +319,34 @@ test "icons: found by name or path, scaled, and never outside their directories"
         }?
     }
 }
+
+test "the clipboard's chip, pins and pictures, and the question before what cannot be undone" {
+    provide { Screen } {
+        std.r#test.with_temp_dir("bw-clips-") { dir =>
+            let c = Canvas.new(64, 64)
+            c.fill_rect(c.bounds(), rgb(0x336699))
+            std.sys.Fs.write("$dir/shot.png", encode_png(c).into_vec())?
+            let r = Renderer.open([])?
+            defer Renderer.close(move r)
+            let v = sample_view()
+            v.query = ""
+            v.rows[1] = RowView { title: "Image", icon: .Picture { path: "$dir/shot.png" }, tag: "Clip" }
+            let l = r.draw(v, 680, 480, 120)
+            assert count(r.canvas, row_rect(l, 1), 0xFF33_6699) == 32 * 32
+            let plain_search = count(r.canvas, l.search, YELLOW)
+            let plain_row = count(r.canvas, row_rect(l, 1), YELLOW)
+            assert reddish(r.canvas, l.card) == 0
+            v.chip = "Clipboard"
+            v.rows[1].is_pinned = true
+            r.draw(v, 680, 480, 120)
+            assert count(r.canvas, l.search, YELLOW) > plain_search + 500
+            assert count(r.canvas, row_rect(l, 1), YELLOW) > plain_row
+            let chosen_row = count(r.canvas, row_rect(l, 0), YELLOW)
+            // The question takes the footer's place, and marks the row it is about.
+            v.confirm = "Reboot"
+            r.draw(v, 680, 480, 120)
+            assert reddish(r.canvas, l.footer) > 0
+            assert reddish(r.canvas, row_rect(l, 0)) > 0 && count(r.canvas, row_rect(l, 0), YELLOW) < chosen_row
+        }?
+    }
+}

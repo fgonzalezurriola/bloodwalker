@@ -1,0 +1,86 @@
+namespace bloodwalker
+
+bundle LiveSeat = {
+    blood_ipc_sys.Ipc, blood_ipc_sys.Resident, blood_sys.Font, blood_sys.Sqlite, blood_sys.WlOs, blood_sys.Xkb, std.os.Libc, std.sys.Clock.Live,
+    std.sys.ProcSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks
+}
+
+/// A session in `dir` whose compositor is not there.
+priv fn lone_session(dir: str) -> Session {
+    Session { runtime_dir: dir.clone(), data_home: std.path.join(dir, "data"), wayland_socket: std.path.join(dir, "wayland-9") }
+}
+
+priv fn told(session: Session, command: str) -> str needs { blood_ipc_sys.Ipc } {
+    try { ask_daemon(session, command)?.trim() } catch { std.os.Errno { code } => "! ${std.os.Errno { code }.message()}" }
+}
+
+/// Asks until the answer has `part` in it, and returns whether it ever did.
+priv fn comes_to(session: Session, command: str, part: str) -> bool needs { blood_ipc_sys.Ipc, std.sys.Clock } {
+    for _ in 0..300 {
+        if told(session, command).contains(part) { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+test "the daemon answers, follows the files and leaves nothing behind" {
+    provide { LiveSeat } {
+        let t = std.r#test.TempDir.with_prefix("bw-daemon")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let session = lone_session(t.path())
+        let signals = blood_ipc_sys.Signals.open()?
+        defer blood_ipc_sys.Signals.close(move signals)
+        let wrong: Vec<str> = []
+        let ended = ""
+        scope {
+            let client = fork {
+                let bad: Vec<str> = []
+                if !comes_to(session, "ping", "pong") { bad.push("no pong") }
+                if !comes_to(session, "stats", "\"system\":6") { bad.push("no news") }
+                for c in [
+                    ("dance", "err unknown command"), ("open nope", "err unknown mode"), ("ping loudly", "err ping takes nothing")
+                    ("open all calc", "err open takes one mode"), ("", "err no command"), ("close", "ok closed"), ("reload", "ok")
+                    ("toggle clipboard", "err there is no compositor to show a window")
+                ] {
+                    let answer = told(session, c.0)
+                    if answer != c.1 { bad.push("${c.0}: $answer") }
+                }
+                let stats = told(session, "stats")
+                for part in ["\"visible\":false", "\"connected\":false", "\"clipboard\":0", "\"rss_kib\":"] { if !stats.contains(part) { bad.push(stats.clone()) } }
+                // The first clip makes the directory, which nobody could watch before.
+                let dir = std.path.join(session.data_home, "bloodwalker/clipboard")
+                if (try ingest_clip(dir, "text/plain", "one", 1)).is_err() { bad.push("no clip") }
+                let _ = told(session, "reload-clip")
+                if !comes_to(session, "stats", "\"clipboard\":1") { bad.push("one clip") }
+                // From here on the watch tells.
+                std.sys.Clock.sleep(std.time.millis(50))
+                if (try ingest_clip(dir, "text/plain", "two", 2)).is_err() { bad.push("no clip") }
+                if !comes_to(session, "stats", "\"clipboard\":2") { bad.push("two clips") }
+                if told(session, "quit") != "ok" { bad.push("quit") }
+                bad
+            }
+            ended = try { run_daemon(session, "/bin/true", signals)?; "well" } catch { DaemonError { why } => why }
+            wrong = std.tasks.Task.join_ok(move client)
+        }
+        assert ended == "well"
+        assert wrong == Vec.new<str>()
+        assert !std.sys.Fs.exists(std.path.join(t.path(), blood_ipc_sys.SOCKET_NAME))?
+    }
+}
+
+test "a daemon that cannot serve says why" {
+    provide { LiveSeat } {
+        let t = std.r#test.TempDir.with_prefix("bw-daemon")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let signals = blood_ipc_sys.Signals.open()?
+        defer blood_ipc_sys.Signals.close(move signals)
+        let session = lone_session(t.path())
+        let first = blood_ipc_sys.Server.open(t.path())?
+        let taken = try { run_daemon(session, "", signals)?; "" } catch { DaemonError { why } => why }
+        first.close()
+        session.wayland_socket = ""
+        let blind = try { run_daemon(session, "", signals)?; "" } catch { DaemonError { why } => why }
+        assert taken == "another bloodwalkerd is running"
+        assert blind == "no wayland session (WAYLAND_DISPLAY is not set)"
+    }
+}

@@ -1,0 +1,139 @@
+namespace bloodwalker
+
+/// Every provider, for `Sources.refresh`.
+pub const ALL_KINDS: u64 = 63
+
+/// How many entries each provider has.
+@derive(Copy, Eq, Show)
+pub struct Counts { pub apps: u64 = 0, pub threads: u64 = 0, pub windows: u64 = 0, pub clips: u64 = 0, pub system: u64 = 0 }
+
+/// What the providers last read, each apart from the others so that one can be read again alone.
+/// Give it back with `close`.
+pub linear struct Sources {
+    priv session: Session
+    priv t3: T3Source
+    priv usage: blood_fff.FrecencyStore
+    priv apps: Vec<Entry>
+    priv threads: Vec<Entry>
+    priv windows: Vec<Entry>
+    priv clips: Vec<Entry>
+    /// The directories that hold desktop files.
+    priv app_dirs: Vec<str>
+    /// Whether to look for niri's socket when the one given does not answer.
+    priv finds_niri: bool
+}
+
+/// Reads nothing yet.
+pub fn Sources.new(session: Session) -> Sources {
+    Sources {
+        session: session.clone(), t3: T3Source.new(t3_data_dir(session)), usage: blood_fff.FrecencyStore.new()
+        apps: [], threads: [], windows: [], clips: [], app_dirs: [], finds_niri: false
+    }
+}
+
+/// As `new`, for something that outlives the compositor it was started by: niri's socket is looked
+/// for again, among those of our own Wayland display, whenever it stops answering.
+pub fn Sources.lasting(session: Session) -> Sources {
+    let s = Sources.new(session)
+    s.finds_niri = true
+    s
+}
+
+pub fn Sources.close(move s: Sources) needs { blood_sys.Sqlite } {
+    let Sources { t3, .. } = move s
+    t3.close()
+}
+
+pub fn Sources.app_dirs(s: Sources) -> Vec<str> { s.app_dirs.clone() }
+/// Niri's socket, as far as is known.
+pub fn Sources.niri_socket(s: Sources) -> str { s.session.niri_socket.clone() }
+
+pub fn Sources.counts(s: Sources) -> Counts {
+    Counts { apps: s.apps.len(), threads: s.threads.len(), windows: s.windows.len(), clips: s.clips.len(), system: system_entries().len() }
+}
+
+pub fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// Reads the providers in `kinds`, and how often things were used, and says what could not be read.
+/// One that fails leaves the others alone.
+pub fn Sources.refresh(mut s: Sources, kinds: u64) -> Vec<str> needs { blood_ipc_sys.Ipc, blood_sys.Sqlite, std.sys.Clock, std.sys.Fs } {
+    let notes: Vec<str> = []
+    if kinds & ProviderKind.Desktop.bit() != 0 {
+        let scan = scan_desktop(s.session)
+        s.apps = [app.to_entry() for app in scan.apps]
+        s.app_dirs = scan.dirs.clone()
+        for p in scan.problems { notes.push("skipped $p") }
+    }
+    if kinds & ProviderKind.T3Thread.bit() != 0 {
+        // What was read before stays when this fails.
+        if s.t3.refresh_settled() is .Stale { why } { notes.push(why.message()) }
+        s.threads = s.t3.entries(unix_now())
+    }
+    if kinds & ProviderKind.NiriWindow.bit() != 0 { s.read_windows(mut notes) }
+    if kinds & ProviderKind.Clipboard.bit() != 0 && clip_dir(s.session) is .Some(dir) {
+        let read = try ClipStore.load(dir)
+        match read {
+            .Ok(store) => s.clips = store.entries(dir)
+            .Err(why) => notes.push("${why.path}: ${why.kind.message()}")
+        }
+    }
+    // Windows take their pictures from the applications.
+    if kinds & (ProviderKind.Desktop.bit() | ProviderKind.NiriWindow.bit()) != 0 { link_window_icons(s.apps, mut s.windows) }
+    s.usage = load_usage(s.session, mut notes)
+    notes
+}
+
+fn Sources.read_windows(mut s: Sources, mut notes: Vec<str>) needs { blood_ipc_sys.Ipc, std.sys.Fs } {
+    let asked = try list_windows(s.session.niri_socket)
+    if s.finds_niri && asked is .Err(.NoSocket | .Io { .. }) {
+        let display = std.path.file_name(s.session.wayland_socket) ?? ""
+        if display.len() > 0 && discover_socket(s.session.runtime_dir, display) is .Some(found) {
+            s.session.niri_socket = found.clone()
+            asked = try list_windows(found)
+        }
+    }
+    match asked {
+        .Ok(windows) => s.windows = [w.to_entry() for w in windows]
+        // Windows that may be gone are worse than none.
+        .Err(why) => { s.windows = []; notes.push(why.message()) }
+    }
+}
+
+/// Everything read so far, indexed.
+pub fn Sources.snapshot(s: Sources) -> Snapshot needs { std.sys.Clock } {
+    let all = Vec.with_capacity<Entry>(s.apps.len() + s.threads.len() + s.windows.len() + s.clips.len() + 8)
+    for list in [s.apps.view_of(), s.threads.view_of(), s.windows.view_of(), s.clips.view_of()] { for e in list { all.push(e.clone()) } }
+    for e in move system_entries() { all.push(e) }
+    Snapshot.build(move all, s.usage, unix_now())
+}
+
+/// Where uses are kept, or `.None` without an absolute directory to keep them in.
+priv fn usage_path(session: Session) -> Option<str> {
+    if !session.data_home.starts_with("/") { return .None }
+    .Some(std.path.join(session.data_home, "bloodwalker/frecency.tsv"))
+}
+
+priv fn load_usage(session: Session, mut notes: Vec<str>) -> blood_fff.FrecencyStore needs { std.sys.Fs } {
+    let .Some(path) = usage_path(session) else { return blood_fff.FrecencyStore.new() }
+    blood_fff.FrecencyStore.load(path) catch {
+        std.sys.IoError { kind, path } => { notes.push("$path: ${kind.message()}"); blood_fff.FrecencyStore.new() }
+    }
+}
+
+/// Counts a use, and says why when it could not. What has no stable id is left out: windows, sums,
+/// and above all clips. So is what cannot be undone, which must not climb to where a finger slips.
+/// A store that cannot be read is not written over.
+pub fn record_use(entry: Entry, session: Session) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
+    if !blood_fff.is_stable_id(entry.id) || entry.confirm.len() > 0 { return .None }
+    let .Some(path) = usage_path(session) else { return .None }
+    let now = unix_now()
+    try {
+        let usage = blood_fff.FrecencyStore.load(path)?
+        usage.record(entry.id, now)?
+        usage.save(path, now)?
+        .None
+    } catch {
+        std.sys.IoError { kind, path } => .Some("use not recorded: $path: ${kind.message()}")
+        blood_fff.BadId { .. } => .Some("use not recorded")
+    }
+}

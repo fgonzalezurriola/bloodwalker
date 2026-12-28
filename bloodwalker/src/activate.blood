@@ -6,15 +6,43 @@ pub enum Prepared {
     Start(Plan)
     OpenThread(Plan)
     Focus { id: u64 }
+    /// Runs the plan with `bytes` as its input.
+    Copy { plan: Plan, bytes: str }
+    /// Runs the plan with the file at `path` as its input.
+    CopyFile { plan: Plan, path: str }
+    Overview
+    Reload
+}
+
+/// The program that puts things on the clipboard. It gets them through its input, where no other
+/// program can see them go by.
+priv fn plan_copy(args: [str], session: Session) -> Plan needs { blood_ipc_sys.Ipc } fails { LaunchError } {
+    let argv: Vec<str> = ["wl-copy"]
+    for a in args { argv.push(a.clone()) }
+    plan_launch(argv, "", false, session)?
 }
 
 /// `t3_bin` is the program that opens T3 Code's links.
-pub fn prepare(entry: Entry, t3_bin: str, session: Session) -> Prepared needs { blood_ipc_sys.Ipc } fails { LaunchError } {
+pub fn prepare(entry: Entry, t3_bin: str, session: Session) -> Prepared needs { blood_ipc_sys.Ipc, std.sys.Fs } fails { LaunchError } {
     match entry.action {
         .Launch { argv, cwd, terminal } => .Start(plan_launch(argv, cwd, terminal, session)?)
         .OpenThread { url } => .OpenThread(plan_t3(t3_bin, url)?)
         .FocusWindow { id } => .Focus { id }
+        .CopyText { text } => .Copy { plan: plan_copy(["-n"], session)?, bytes: text.clone() }
+        .CopyClip { id } => prepare_clip(id, session)?
+        .ToggleOverview => .Overview
+        .Reload => .Reload
     }
+}
+
+/// Reads the clip `id` from the history as it is now. The entry shown held only a glimpse of it.
+priv fn prepare_clip(id: str, session: Session) -> Prepared needs { blood_ipc_sys.Ipc, std.sys.Fs } fails { LaunchError } {
+    let .Some(dir) = clip_dir(session) else { fail .NoClip }
+    let s = ClipStore.load(dir) catch { std.sys.IoError { .. } => fail .NoClip }
+    let .Some(i) = s.find(id) else { fail .NoClip }
+    let plan = plan_copy(["--type", s.clips[i].mime.clone()], session)?
+    if s.clips[i].image_path(dir) is .Some(path) { return .CopyFile { plan, path: path.clone() } }
+    .Copy { plan, bytes: s.clips[i].payload.clone() }
 }
 
 /// What `carry_out` would do, for `--dry-run`.
@@ -22,17 +50,21 @@ pub fn Prepared.describe(p: Prepared) -> str {
     match p {
         .Start(plan) | .OpenThread(plan) => show_plan(plan)
         .Focus { id } => "focus window $id\n"
+        .Copy { plan, bytes } => "${show_plan(plan)}input: ${bytes.len()} bytes\n"
+        .CopyFile { plan, path } => "${show_plan(plan)}input: ${printable(path)}\n"
+        .Overview => "toggle niri's overview\n"
+        .Reload => "have the daemon read everything again\n"
     }
 }
 
-/// Does it, and says what was done. `title` names the entry.
-pub fn Prepared.carry_out(p: Prepared, title: str, session: Session) -> str needs { blood_ipc_sys.Ipc, std.sys.Clock } fails { LaunchError } {
+/// Does it, and says what was done. `title` names the entry. `is_over` cuts short what waits.
+pub fn Prepared.carry_out(p: Prepared, title: str, session: Session, is_over: () -> bool) -> str needs { blood_ipc_sys.Ipc, std.sys.Clock } fails { LaunchError } {
     match p {
         .Start(plan) => {
             let pid = plan.start()?
             "started ${printable(title)}, pid $pid\n"
         }
-        .OpenThread(plan) => match open_thread(plan, session.niri_socket)? {
+        .OpenThread(plan) => match open_thread(plan, session.niri_socket, is_over)? {
             .Focused { id } => "opened the thread and focused window $id\n"
             .LeftAlone => "opened the thread; no single T3 Code window to focus\n"
             .NoCompositor => "opened the thread; niri did not answer, so focus was left alone\n"
@@ -41,7 +73,37 @@ pub fn Prepared.carry_out(p: Prepared, title: str, session: Session) -> str need
             focus_window(session.niri_socket, id) catch { why => fail .Window { why } }
             "focused window $id\n"
         }
+        .Copy { plan, bytes } => {
+            let input = blood_ipc_sys.Input.of_bytes(bytes) catch { std.os.Errno { code } => fail .Spawn { program: plan.program.clone(), code } }
+            plan.start_reading(move input)?
+            "copied ${printable(title)}\n"
+        }
+        .CopyFile { plan, path } => {
+            let input = blood_ipc_sys.Input.of_file(path) catch { std.os.Errno { .. } => fail .NoClip }
+            plan.start_reading(move input)?
+            "copied ${printable(title)}\n"
+        }
+        .Overview => { toggle_overview(session.niri_socket) catch { why => fail .Window { why } }; "toggled niri's overview\n" }
+        .Reload => {
+            ask_daemon(session, "reload") catch { std.os.Errno { code } => fail .NoDaemon { code } }
+            "reloaded\n"
+        }
     }
+}
+
+/// How long a daemon gets to answer. It does nothing slow before it does.
+const DAEMON_MS: u64 = 500
+
+/// Sends one command to the daemon and returns its answer.
+pub fn ask_daemon(session: Session, command: str) -> str needs { blood_ipc_sys.Ipc } fails { std.os.Errno } {
+    if session.runtime_dir.len() == 0 { fail std.os.Errno { code: std.os.ENOENT } }
+    let deadline = blood_ipc_sys.Deadline.after_ms(DAEMON_MS)
+    let s = blood_ipc_sys.Socket.connect(std.path.join(session.runtime_dir, blood_ipc_sys.SOCKET_NAME), deadline)?
+    defer blood_ipc_sys.Socket.close(move s)
+    s.send_all("$command\n", deadline)?
+    let line = std.bytes.Bytes.new()
+    s.read_line(mut line, 65536, deadline)?
+    line.into_str_lossy()
 }
 
 priv fn show_plan(p: Plan) -> str {

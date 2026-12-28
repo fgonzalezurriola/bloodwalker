@@ -10,6 +10,9 @@ const KEY_DOWN: u32 = 0xFF54
 const KEY_PAGE_UP: u32 = 0xFF55
 const KEY_PAGE_DOWN: u32 = 0xFF56
 const KEY_F1: u32 = 0xFFBE
+/// The first and the last of the modifier keys.
+const KEY_SHIFT_L: u32 = 0xFFE1
+const KEY_HYPER_R: u32 = 0xFFEE
 
 const MAX_QUERY_BYTES: u64 = 1024
 /// Rows that one step of a wheel moves.
@@ -26,12 +29,23 @@ pub enum Outcome {
     Close
     /// Activate the entry at this place in the snapshot.
     Open { entry: u64 }
+    /// Activate `Launcher.answer`.
+    OpenAnswer
+    /// Pin the clip at this place in the snapshot, or let it go.
+    Pin { entry: u64 }
+    /// Forget the clip at this place in the snapshot.
+    Delete { entry: u64 }
 }
 
 /// The launcher without its window: a query, what it finds, and which result is chosen.
 pub struct Launcher {
     pub snapshot: Snapshot
     pub query: str
+    pub mode: Mode = .All
+    /// Unix seconds, for telling how old things are.
+    pub now: i64 = 0
+    /// What the query comes to, when it is a sum. It stands before every other result.
+    pub answer: Option<Entry> = .None
     /// The chosen result, from 0 at the best.
     pub selected: u64 = 0
     /// The first result in view.
@@ -39,6 +53,10 @@ pub struct Launcher {
     pub visible: u64 = 0
     pub hovered: Option<u64> = .None
     pub problem: str = ""
+    /// The entry that has been asked for once, and acts when asked for again.
+    priv pending: Option<str> = .None
+    /// The user has chosen a row, rather than taking the best one as it comes.
+    priv is_chosen: bool = false
     priv found: blood_fff.SearchResults = blood_fff.SearchResults {}
     priv scratch: blood_fff.SearchScratch
     priv limit: u64 = blood_fff.DEFAULT_LIMIT
@@ -46,22 +64,81 @@ pub struct Launcher {
     priv scroll: i64 = 0
 }
 
-pub fn Launcher.new(move snapshot: Snapshot, query: str) -> Launcher {
-    let l = Launcher { snapshot, query: query.clone(), scratch: blood_fff.SearchScratch.new() }
+pub fn Launcher.new(move snapshot: Snapshot, query: str, mode: Mode, now: i64) -> Launcher {
+    let l = Launcher { snapshot, query: query.clone(), mode, now, scratch: blood_fff.SearchScratch.new() }
     l.search()
     l
 }
 
-/// How many results there are, in view or not.
-pub fn Launcher.total(l: Launcher) -> u64 { l.found.total }
-
-/// The entry behind result `place`.
-pub fn Launcher.entry_at(l: Launcher, place: u64) -> Option<u64> {
-    if place < l.found.matches.len() { .Some(l.found.matches[place].index) } else { .None }
+/// Starts over for `mode`, with nothing typed.
+pub fn Launcher.reset(mut l: Launcher, mode: Mode, now: i64) {
+    l.mode = mode
+    l.now = now
+    l.query = ""
+    l.restart()
 }
 
+/// Takes a newer snapshot. A row the user chose stays chosen for as long as it is there, and one
+/// that has gone gives its place to the next.
+pub fn Launcher.replace(mut l: Launcher, move snapshot: Snapshot, now: i64) {
+    let kept: Option<str> = .None
+    if l.is_chosen && l.entry_at(l.selected) is .Some(i) { kept = .Some(l.snapshot.entries[i].id.clone()) }
+    l.snapshot = snapshot
+    l.now = now
+    l.hovered = .None
+    l.search()
+    if kept is .Some(id) {
+        // It may have moved past those ranked so far.
+        let place = l.place_of(id)
+        while place is .None && l.found.matches.len() < l.found.total {
+            l.limit = l.limit.saturating_mul(2)
+            l.search()
+            place = l.place_of(id)
+        }
+        if place is .Some(p) { l.selected = p }
+    }
+    l.reveal()
+    if l.pending is .Some(id) && !l.is_at(l.selected, id) { l.pending = .None }
+}
+
+fn Launcher.place_of(l: Launcher, id: str) -> Option<u64> {
+    let .Some(i) = l.found.matches.find_index({ m => l.snapshot.entries[m.index].id == id }) else { return .None }
+    .Some(i + l.lead())
+}
+
+/// Whether result `place` is the entry `id`.
+fn Launcher.is_at(l: Launcher, place: u64, id: str) -> bool { l.entry_at(place) is .Some(i) && l.snapshot.entries[i].id == id }
+
+/// How many results stand before those found.
+fn Launcher.lead(l: Launcher) -> u64 { if l.answer is .Some(_) { 1 } else { 0 } }
+
+/// How many results have been ranked, and so can be shown.
+fn Launcher.ranked(l: Launcher) -> u64 { l.lead() + l.found.matches.len() }
+
+/// How many results there are, in view or not.
+pub fn Launcher.total(l: Launcher) -> u64 { l.lead() + l.found.total }
+
+/// The place in the snapshot of result `place`. `.None` past the end, and for the answer.
+pub fn Launcher.entry_at(l: Launcher, place: u64) -> Option<u64> {
+    if place < l.lead() || place >= l.ranked() { return .None }
+    .Some(l.found.matches[place - l.lead()].index)
+}
+
+/// The entry that an `Open` or an `OpenAnswer` is about.
+pub fn Launcher.chosen(l: Launcher, o: Outcome) -> Option<Entry> {
+    match o {
+        .Open { entry } => .Some(l.snapshot.entries[entry].clone())
+        .OpenAnswer => l.answer.clone()
+        _ => .None
+    }
+}
+
+/// Whether only the clipboard's history is being looked through.
+pub fn Launcher.is_clipboard(l: Launcher) -> bool { route_query(l.query, l.mode).kinds == ProviderKind.Clipboard.bit() }
+
 fn Launcher.search(mut l: Launcher) {
-    let route = route_query(l.query)
+    let route = route_query(l.query, l.mode)
+    l.answer = if route.calc == .No { .None } else { calc_entry(route.text, route.calc == .Yes) }
     l.snapshot.corpus.search(route.text, blood_fff.SearchOptions { limit: l.limit, kinds: route.kinds }, mut l.scratch, mut l.found)
 }
 
@@ -72,6 +149,8 @@ fn Launcher.restart(mut l: Launcher) {
     l.scroll = 0
     l.hovered = .None
     l.problem = ""
+    l.pending = .None
+    l.is_chosen = false
     l.limit = blood_fff.DEFAULT_LIMIT
     l.search()
 }
@@ -84,7 +163,7 @@ pub fn Launcher.set_visible(mut l: Launcher, rows: u64) {
 
 /// Ranks further down when the view comes near the end of what has been ranked.
 fn Launcher.reach(mut l: Launcher, place: u64) {
-    while place >= l.found.matches.len() && l.found.matches.len() < l.found.total {
+    while place >= l.ranked() && l.found.matches.len() < l.found.total {
         l.limit = l.limit.saturating_mul(2)
         l.search()
     }
@@ -93,23 +172,37 @@ fn Launcher.reach(mut l: Launcher, place: u64) {
 fn Launcher.reveal(mut l: Launcher) {
     let rows = std.num.max(l.visible, 1)
     l.reach(std.num.max(l.selected, l.first) + rows)
-    let last = l.found.matches.len().saturating_sub(1)
+    let last = l.ranked().saturating_sub(1)
     if l.selected > last { l.selected = last }
     if l.selected < l.first { l.first = l.selected }
     if l.selected >= l.first + rows { l.first = l.selected + 1 - rows }
-    l.first = std.num.min(l.first, l.found.matches.len().saturating_sub(rows))
+    l.first = std.num.min(l.first, l.ranked().saturating_sub(rows))
 }
 
 /// Chooses the result `by` places away, stopping at either end.
 pub fn Launcher.step(mut l: Launcher, by: i64) -> Outcome {
     let was = l.selected
     let to = l.selected.to_i64() + by
-    l.selected = if to < 0 { 0 } else { std.num.min(to.to_u64(), l.found.total.saturating_sub(1)) }
+    l.selected = if to < 0 { 0 } else { std.num.min(to.to_u64(), l.total().saturating_sub(1)) }
     l.reveal()
-    if l.selected == was { .Idle } else { .Redraw }
+    if l.selected == was { return .Idle }
+    l.is_chosen = true
+    l.pending = .None
+    .Redraw
 }
 
 pub fn Launcher.on_key(mut l: Launcher, sym: u32, mods: blood_sys.Modifiers, text: str) -> Outcome {
+    // A lone modifier says nothing yet.
+    if sym >= KEY_SHIFT_L && sym <= KEY_HYPER_R { return .Idle }
+    let .Some(asked) = std.mem.take(mut l.pending) else { return l.take_key(sym, mods, text) }
+    let is_enter = sym == KEY_RETURN || sym == KEY_KP_ENTER || sym == KEY_ISO_ENTER
+    if is_enter && l.is_at(l.selected, asked) && l.entry_at(l.selected) is .Some(entry) { return .Open { entry } }
+    if sym == KEY_ESCAPE { return .Redraw }
+    // Any other key takes the question back, and then does what it always does.
+    match l.take_key(sym, mods, text) { .Idle => .Redraw, other => other }
+}
+
+fn Launcher.take_key(mut l: Launcher, sym: u32, mods: blood_sys.Modifiers, text: str) -> Outcome {
     let page = std.num.max(l.visible, 1).to_i64()
     match sym {
         KEY_ESCAPE => return .Close
@@ -126,7 +219,8 @@ pub fn Launcher.on_key(mut l: Launcher, sym: u32, mods: blood_sys.Modifiers, tex
         // Caps Lock makes these capitals.
         return match if sym >= 'A' && sym <= 'Z' { sym + 32 } else { sym } {
             'n' => l.step(1)
-            'p' => l.step(-1)
+            'p' => if l.is_clipboard() { l.on_clip(true) } else { l.step(-1) }
+            'd' => if l.is_clipboard() { l.on_clip(false) } else { .Idle }
             'w' => l.cut_word()
             'u' => l.cut_to(0)
             _ => .Idle
@@ -175,17 +269,33 @@ fn Launcher.cut_word(mut l: Launcher) -> Outcome {
     l.cut_to(end)
 }
 
-fn Launcher.open(l: Launcher, place: u64) -> Outcome {
-    match l.entry_at(place) { .Some(entry) => .Open { entry }, .None => .Idle }
+/// Pins the chosen clip, or deletes it.
+fn Launcher.on_clip(mut l: Launcher, is_pin: bool) -> Outcome {
+    let .Some(entry) = l.entry_at(l.selected) else { return .Idle }
+    // From here on it is this clip that is chosen, wherever pinning takes it.
+    l.is_chosen = true
+    if is_pin { .Pin { entry } } else { .Delete { entry } }
+}
+
+/// Activates result `place`, or asks first when that cannot be undone. Only Enter answers.
+fn Launcher.open(mut l: Launcher, place: u64) -> Outcome {
+    if place < l.lead() { return .OpenAnswer }
+    let .Some(entry) = l.entry_at(place) else { return .Idle }
+    if l.snapshot.entries[entry].confirm.len() == 0 { return .Open { entry } }
+    l.selected = place
+    l.is_chosen = true
+    l.pending = .Some(l.snapshot.entries[entry].id.clone())
+    l.reveal()
+    .Redraw
 }
 
 /// Activates the row `slot` places below the first one in view.
-pub fn Launcher.open_row(l: Launcher, slot: u64) -> Outcome { if slot < l.visible { l.open(l.first + slot) } else { .Idle } }
+pub fn Launcher.open_row(mut l: Launcher, slot: u64) -> Outcome { if slot < l.visible { l.open(l.first + slot) } else { .Idle } }
 
 /// Marks the row under the pointer, if any.
 pub fn Launcher.hover(mut l: Launcher, slot: Option<u64>) -> Outcome {
     let now: Option<u64> = .None
-    if slot is .Some(s) && l.first + s < l.found.matches.len() { now = .Some(l.first + s) }
+    if slot is .Some(s) && l.first + s < l.ranked() { now = .Some(l.first + s) }
     if now == l.hovered { return .Idle }
     l.hovered = now
     .Redraw
@@ -200,16 +310,29 @@ pub fn Launcher.on_scroll(mut l: Launcher, steps_120: i32) -> Outcome {
     let was = l.first
     let to = std.num.max(l.first.to_i64() + rows, 0).to_u64()
     l.reach(to + l.visible)
-    l.first = std.num.min(to, l.found.matches.len().saturating_sub(l.visible))
+    l.first = std.num.min(to, l.ranked().saturating_sub(l.visible))
     if l.first == was { return .Idle }
     l.hovered = .None
-    l.selected = std.num.clamp(l.selected, l.first, l.first + l.visible - 1)
+    let chosen = std.num.clamp(l.selected, l.first, l.first + l.visible - 1)
+    if chosen != l.selected { l.selected = chosen; l.is_chosen = true; l.pending = .None }
     .Redraw
+}
+
+/// What stands where the rows would, when there are none.
+fn Launcher.empty_text(l: Launcher) -> str {
+    let route = route_query(l.query, l.mode)
+    let is_blank = route.text.trim_view().len() == 0
+    if l.is_clipboard() && is_blank { return "The clipboard history is empty" }
+    if route.calc == .Yes { return if is_blank { "Type a sum" } else { calc_problem(route.text) } }
+    blood_ui.NO_RESULTS
 }
 
 /// What to draw: the rows in view and what is around them.
 pub fn Launcher.view(l: Launcher) -> blood_ui.LauncherView {
-    let to = std.num.min(l.first + l.visible, l.found.matches.len())
+    let to = std.num.min(l.first + l.visible, l.ranked())
+    let is_clipboard = l.is_clipboard()
+    let confirm = ""
+    if l.pending is .Some(_) && l.entry_at(l.selected) is .Some(i) { confirm = l.snapshot.entries[i].confirm.clone() }
     blood_ui.LauncherView {
         query: l.query.clone()
         rows: [l.row(i) for i in std.num.min(l.first, to)..to]
@@ -218,20 +341,49 @@ pub fn Launcher.view(l: Launcher) -> blood_ui.LauncherView {
         selected: l.selected
         hovered: l.hovered
         problem: l.problem.clone()
+        chip: match l.mode { .All => "", .Apps => "Apps", .T3 => "T3 Code", .Windows => "Windows", .Calc => "Calculator", .Clipboard => "Clipboard" }
+        placeholder: match l.mode {
+            .All => blood_ui.PLACEHOLDER
+            .Apps => "Search apps..."
+            .T3 => "Search T3 threads..."
+            .Windows => "Search windows..."
+            .Calc => "Type a sum, such as 12 * (3 + 4)..."
+            .Clipboard => "Search clipboard history..."
+        }
+        hints: if is_clipboard { .Clipboard } else if l.answer is .Some(_) && l.selected == 0 { .Answer } else { .Open }
+        empty: l.empty_text()
+        confirm
     }
 }
 
+/// What stands under a title: its age and what else is known.
+priv fn subtitle_of(e: Entry, now: i64) -> str {
+    if e.stamp == 0 { return e.subtitle.clone() }
+    let age = show_age(e.stamp, now)
+    if e.subtitle.len() > 0 { "$age · ${e.subtitle}" } else { age }
+}
+
+priv fn system_icon(name: str) -> blood_ui.Icon { match name { "lock" => .Lock, "overview" => .Overview, "reload" => .Reload, _ => .System } }
+
 fn Launcher.row(l: Launcher, place: u64) -> blood_ui.RowView {
-    let e: view Entry = l.snapshot.entries[l.found.matches[place].index]
+    if place < l.lead() && l.answer is .Some(a) {
+        return blood_ui.RowView { title: a.title.clone(), subtitle: a.subtitle.clone(), icon: .Calculator, tag: "Calc" }
+    }
+    let i = place - l.lead()
+    let e: view Entry = l.snapshot.entries[l.found.matches[i].index]
     blood_ui.RowView {
         title: e.title.clone()
-        subtitle: e.subtitle.clone()
-        spans: [blood_ui.Span { start: s.start, end: s.end } for s in l.found.spans_of(place)]
+        subtitle: subtitle_of(e, l.now)
+        spans: [blood_ui.Span { start: s.start, end: s.end } for s in l.found.spans_of(i)]
         icon: match e.kind {
             .Desktop => .App { name: e.icon.clone() }
             .T3Thread => .Thread
             .NiriWindow => .Window { name: e.icon.clone() }
+            .Calc => .Calculator
+            .Clipboard => if e.icon.len() > 0 { .Picture { path: e.icon.clone() } } else { .Clipboard }
+            .System => system_icon(e.icon)
         }
-        tag: match e.kind { .Desktop => "App", .T3Thread => "T3 Code", .NiriWindow => "Window" }
+        tag: match e.kind { .Desktop => "App", .T3Thread => "T3 Code", .NiriWindow => "Window", .Calc => "Calc", .Clipboard => "Clip", .System => "Sys" }
+        is_pinned: e.is_pinned
     }
 }

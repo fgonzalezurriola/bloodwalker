@@ -112,14 +112,20 @@ pub fn focus_window(socket: str, id: u64) needs { blood_ipc_sys.Ipc } fails { Ni
     check_handled(ask(socket, "{\"Action\":{\"FocusWindow\":{\"id\":$id}}}\n")?)?
 }
 
+/// Opens niri's overview, or closes it.
+pub fn toggle_overview(socket: str) needs { blood_ipc_sys.Ipc } fails { NiriError } {
+    check_handled(ask(socket, "{\"Action\":{\"ToggleOverview\":{}}}\n")?)?
+}
+
 /// Looks in `runtime_dir` for the only niri socket that answers. For shells started outside the
 /// compositor, and only when asked for: with several sessions, guessing would act on the wrong one.
-pub fn discover_socket(runtime_dir: str) -> Option<str> needs { blood_ipc_sys.Ipc, std.sys.Fs } {
+/// A `display` such as `wayland-1` looks only among the sockets of that session.
+pub fn discover_socket(runtime_dir: str, display: str) -> Option<str> needs { blood_ipc_sys.Ipc, std.sys.Fs } {
     let found: Option<str> = .None
     if !runtime_dir.starts_with("/") { return .None }
     let entries = std.sys.Fs.list(runtime_dir) catch { std.sys.IoError { .. } => { return .None } }
     for e in entries {
-        if !e.name.starts_with("niri.") || !e.name.ends_with(".sock") { continue }
+        if !e.name.starts_with(if display.len() > 0 { "niri.$display." } else { "niri." }) || !e.name.ends_with(".sock") { continue }
         let path = std.path.join(runtime_dir, e.name)
         if (try list_windows(path)).is_err() { continue }
         if found is .Some(_) { return .None }

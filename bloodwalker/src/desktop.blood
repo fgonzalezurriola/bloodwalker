@@ -369,6 +369,8 @@ pub fn parse_desktop(text: str, id: str, path: str, session: Session) -> Reading
 pub struct DesktopScan {
     pub apps: Vec<DesktopApp> = []
     pub problems: Vec<str> = []
+    /// Every directory read, in which a change may change the applications.
+    pub dirs: Vec<str> = []
     /// Ids already decided by a directory of higher priority, shown or not.
     priv taken: Set<str> = Set.new()
     /// Device and inode of the directories being walked, outermost first.
@@ -405,6 +407,7 @@ priv fn scan_dir(dir: str, prefix: str, depth: u64, session: Session, mut scan: 
     // A link back to a directory we are inside of would only repeat it under longer ids.
     if !st.is_dir || scan.active.any({ d => d.0 == here.0 && d.1 == here.1 }) { return }
     scan.active.push(here)
+    scan.dirs.push(dir.clone())
     scan_entries(dir, prefix, depth, session, mut scan)
     scan.active.truncate(scan.active.len() - 1)
 }
@@ -412,11 +415,13 @@ priv fn scan_dir(dir: str, prefix: str, depth: u64, session: Session, mut scan: 
 /// Counts an entry against the scan's limits, noting once when they are reached.
 fn DesktopScan.may_go_on(mut scan: DesktopScan, dir: str) -> bool {
     scan.visited += 1
-    if !scan.stopped && (scan.visited > MAX_SCAN_ENTRIES || scan.bytes > MAX_SCAN_BYTES) {
-        scan.stopped = true
-        scan.problems.push("$dir: too many files, so the rest were not read")
-    }
+    if scan.visited > MAX_SCAN_ENTRIES { scan.stop(dir) }
     !scan.stopped
+}
+
+fn DesktopScan.stop(mut scan: DesktopScan, at: str) {
+    if !scan.stopped { scan.problems.push("$at: too many files, so the rest were not read") }
+    scan.stopped = true
 }
 
 priv fn scan_entries(dir: str, prefix: str, depth: u64, session: Session, mut scan: DesktopScan) needs { blood_ipc_sys.Ipc, std.sys.Fs } {
@@ -440,7 +445,10 @@ priv fn scan_entries(dir: str, prefix: str, depth: u64, session: Session, mut sc
         }
         let id = "$prefix${e.name}"
         if !is_file || !st.is_file || scan.taken.contains(id) { continue }
-        let read = try blood_ipc_sys.read_file(path, MAX_DESKTOP_BYTES)
+        // What is left of the whole scan's share may be less than one file may take.
+        let left = MAX_SCAN_BYTES - scan.bytes
+        let read = try blood_ipc_sys.read_file(path, std.num.min(MAX_DESKTOP_BYTES, left))
+        if left < MAX_DESKTOP_BYTES && read is .Err(std.os.Errno { code }) && code == std.os.EFBIG { scan.stop(path); return }
         // Gone, or no longer a file, since it was listed: it decides nothing.
         if read is .Err(std.os.Errno { code }) && (code == std.os.ENOENT || code == std.os.EINVAL || code == std.os.EISDIR) { continue }
         let _ = scan.taken.insert(id.clone())

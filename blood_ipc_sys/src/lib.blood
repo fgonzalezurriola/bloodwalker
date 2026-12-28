@@ -16,7 +16,9 @@ pub shareable extern service Ipc {
     priv fn read(fd: i32, mut buf: [u8], mut n: u64) -> i32 = "bw_read"
     priv fn passwd_home(mut buf: [u8], mut n: u64) -> i32 = "bw_passwd_home"
     priv fn check_executable(path: [u8]) -> i32 = "bw_check_executable"
-    priv fn spawn(path: [u8], args: [u8], argc: i32, cwd: [u8], mut pid: i32) -> i32 = "bw_spawn_detached"
+    priv fn spawn(path: [u8], args: [u8], argc: i32, cwd: [u8], input: i32, mut pid: i32) -> i32 = "bw_spawn_detached"
+    priv fn bytes_fd(bytes: [u8], mut fd: i32) -> i32 = "bw_bytes_fd"
+    priv fn self_exe(mut buf: [u8], mut n: u64) -> i32 = "bw_self_exe"
     priv fn reap(mut pid: i32, mut status: i32) -> i32 = "bw_reap"
 }
 
@@ -48,6 +50,8 @@ pub const POLLOUT: i32 = 4
 const POLLERR: i32 = 8
 const POLLHUP: i32 = 16
 const POLLNVAL: i32 = 32
+/// What poll reports, asked for or not, of a descriptor that has no more use.
+pub const POLL_FAULT: i32 = 56
 
 /// A non-blocking, close-on-exec Unix stream socket. Give it back with `close`.
 pub linear struct Socket { priv fd: i32 }
@@ -86,7 +90,7 @@ pub fn Socket.into_raw_fd(move s: Socket) -> i32 {
     fd
 }
 
-/// Waits for up to 16 descriptors, `events[i]` being what to wait for on `fds[i]`, and puts what
+/// Waits for up to 32 descriptors, `events[i]` being what to wait for on `fds[i]`, and puts what
 /// happened in `revents`. All are 0 when the time runs out; a negative timeout never does.
 pub fn poll_many(fds: [i32], events: [i32], mut revents: [i32], timeout_ms: i32) needs { Ipc } fails { std.os.Errno }
     requires fds.len() == events.len() && fds.len() == revents.len() {
@@ -246,14 +250,52 @@ pub fn is_executable(path: str) -> bool needs { Ipc } { Ipc.check_executable(pat
 /// its standard streams, default signals and no other descriptor of ours. An empty `cwd` keeps
 /// the current directory. Returns the child's pid, for `reap`; a program that could not be
 /// executed fails here.
-pub fn spawn_detached(program: str, argv: Vec<str>, cwd: str) -> i32 needs { Ipc } fails { std.os.Errno } {
+pub fn spawn_detached(program: str, argv: Vec<str>, cwd: str) -> i32 needs { Ipc } fails { std.os.Errno } { spawn(program, argv, cwd, -1)? }
+
+/// As `spawn_detached`, with `input` as the program's standard input.
+pub fn spawn_reading(program: str, argv: Vec<str>, input: Input) -> i32 needs { Ipc } fails { std.os.Errno } { spawn(program, argv, "", input.fd)? }
+
+/// Something for a child to read. Nobody has to feed it, so neither side can keep the other waiting.
+/// Give it back with `close`; a child that was started keeps its own.
+pub linear struct Input { priv fd: i32 }
+
+pub fn Input.of_bytes(bytes: [u8]) -> Input needs { Ipc } fails { std.os.Errno } {
+    let fd: i32 = -1
+    check(Ipc.bytes_fd(bytes, mut fd))?
+    Input { fd }
+}
+
+/// The regular file at `path`, as `read_file` opens it.
+pub fn Input.of_file(path: str) -> Input needs { Ipc } fails { std.os.Errno } {
+    let fd: i32 = -1
+    let out: [i64; 6] = [0, 0, 0, 0, 0, 0]
+    check(Ipc.open_regular(path, mut fd, mut out))?
+    Input { fd }
+}
+
+pub fn Input.close(move i: Input) needs { Ipc } {
+    let Input { fd } = move i
+    close_quiet(fd)
+}
+
+/// The absolute path of the running program, or `.None` when the system does not say.
+pub fn self_exe() -> Option<str> needs { Ipc } {
+    let bytes = std.bytes.Bytes.zeroed(MAX_HOME)
+    let n: u64 = 0
+    let into: [u8] = bytes.slice_mut(0, MAX_HOME)
+    if Ipc.self_exe(mut into, mut n) != 0 { return .None }
+    let path = bytes.to_str_range(0, n) catch { std.Malformed { .. } => { return .None } }
+    if path.starts_with("/") { .Some(path) } else { .None }
+}
+
+priv fn spawn(program: str, argv: Vec<str>, cwd: str, input: i32) -> i32 needs { Ipc } fails { std.os.Errno } {
     let args = std.bytes.Bytes.new()
     for a in argv {
         args.push_str(a)
         args.push_byte(0)
     }
     let pid: i32 = -1
-    check(Ipc.spawn(program, args, argv.len().to_i32(), cwd, mut pid))?
+    check(Ipc.spawn(program, args, argv.len().to_i32(), cwd, input, mut pid))?
     pid
 }
 

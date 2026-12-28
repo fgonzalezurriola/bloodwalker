@@ -8,6 +8,8 @@ const HEADER: str = "# bloodwalker frecency v1"
 /// Entries that have decayed below this are dropped when saving.
 const FORGET_BELOW: f64 = 0.01
 const MAX_ID_BYTES: u64 = 512
+/// Far more than the store ever grows to.
+const MAX_FILE_BYTES: u64 = 4194304
 
 /// An id that is not a stable provider id, or holds bytes a TSV line cannot carry.
 @derive(Eq, Show)
@@ -92,9 +94,10 @@ pub fn FrecencyStore.format(s: FrecencyStore, now: i64) -> str {
     out
 }
 
-/// Loads `path`; a missing file is an empty store.
+/// Loads `path`; a missing file is an empty store. Fails for one past 4 MiB, and for a pipe or a
+/// device, none of which can make it wait.
 pub fn FrecencyStore.load(path: str) -> FrecencyStore needs { std.sys.Fs } fails { std.sys.IoError } {
-    let bytes = std.sys.Fs.read(path) catch {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_FILE_BYTES) catch {
         std.sys.IoError { kind: .NotFound, .. } => { return FrecencyStore.new() }
         _ => ?
     }

@@ -1,0 +1,9 @@
+Package {
+    name: "bloodwalker_cli"
+    version: "0.1.0"
+    src: "src"
+    entry: "bloodwalker_cli.main"
+    // Nothing else, so that it starts as fast as a program can.
+    deps: [Dep { name: "blood_ipc_sys", source: .Path { path: "../blood_ipc_sys" }, allow_ffi: true }]
+    caps: [.Clock, .Env, .Stdio]
+}

@@ -26,7 +26,7 @@ struct Offer {
 priv fn modern() -> Offer {
     Offer { globals: [
         (.Compositor, 7), (.Shm, 2), (.LayerShell, 5), (.Seat, 11), (.Output, 4)
-        (.FractionalManager, 1), (.Viewporter, 1), (.Presentation, 2)
+        (.FractionalManager, 1), (.Viewporter, 1), (.Presentation, 2), (.CursorShapeManager, 2)
     ] }
 }
 
@@ -131,6 +131,7 @@ priv fn made_by(r: Request) -> Option<(u32, Iface)> {
         .Seat => match r.op { 0 => .Pointer, 1 => .Keyboard, _ => { return .None } }
         .FractionalManager => if r.op == 1 { .FractionalScale } else { return .None }
         .Viewporter => if r.op == 1 { .Viewport } else { return .None }
+        .CursorShapeManager => if r.op == 1 { .CursorShapeDevice } else { return .None }
         .Presentation => if r.op == 1 { at = 1; .PresentationFeedback } else { return .None }
         _ => { return .None }
     }
@@ -144,7 +145,7 @@ priv fn bound_name(r: Request) -> str {
 
 priv fn destroys(iface: Iface, op: u32) -> bool {
     match iface {
-        .Surface | .Buffer | .FractionalScale | .Viewport | .Keyboard => op == 0
+        .Surface | .Buffer | .FractionalScale | .Viewport | .Keyboard | .CursorShapeDevice => op == 0
         .ShmPool | .Pointer => op == 1
         .LayerSurface => op == 7
         .Seat => op == 3
@@ -348,7 +349,7 @@ test "event arguments: every shape and every way to break one" {
     assert event_signature(.Pointer, 7, 9) is .None
     assert event_signature(.Compositor, 6, 0) is .None
     let with_fd: u64 = 0
-    for iface in [Iface.Display, .Registry, .Callback, .Compositor, .Shm, .ShmPool, .Buffer, .Surface, .LayerShell, .LayerSurface, .Seat, .Keyboard, .Pointer, .Output, .FractionalManager, .FractionalScale, .Viewporter, .Viewport, .Presentation, .PresentationFeedback] {
+    for iface in [Iface.Display, .Registry, .Callback, .Compositor, .Shm, .ShmPool, .Buffer, .Surface, .LayerShell, .LayerSurface, .Seat, .Keyboard, .Pointer, .Output, .FractionalManager, .FractionalScale, .Viewporter, .Viewport, .Presentation, .PresentationFeedback, .CursorShapeManager, .CursorShapeDevice] {
         for op in 0u32..32 { if event_signature(iface, 99, op) is .Some(s) { with_fd += fd_count(s) } }
     }
     // The keymap is the only event that carries one.
@@ -570,17 +571,175 @@ test "a stream that makes no sense ends the connection and closes every descript
     }
 }
 
-test "a keymap without its descriptor is refused" {
+test "an event waits for its descriptor, and what follows waits behind it" {
+    provide { Live } {
+        let before = open_fds()?
+        defer expect_open_fds(before)
+        for way in 0..3 {
+            let p = pair()?
+            let w = LayerWindow.from_fd(p.w, WindowOptions {})?
+            defer LayerWindow.close(move w)
+            let m = Mock.new(p.m, modern())
+            defer Mock.close(move m)
+            bring_up(mut w, mut m, 680, 480)?
+            m.event(m.id_of(.Keyboard), 0, [1, KEYMAP.len().to_u32()])?
+            m.focus()?
+            m.key(30, true)?
+            assert settle(mut w, mut m)?.len() == 0 && w.conn.is_open() && !w.has_focus()
+            let out: Vec<WindowEvent> = []
+            match way {
+                0 => {
+                    // It comes with a later event, and everything goes on in order.
+                    let file = blood_sys.memory_file(KEYMAP)?
+                    defer blood_sys.close_fd(file)
+                    m.raw(frame(m.id_of(.Shm), 0, words([1])), .Some(file))?
+                    assert show_events(settle(mut w, mut m)?) == "key:a"
+                }
+                1 => {
+                    m.hang_up()
+                    assert (try w.pump(mut out)) is .Err(.MissingFd { iface: .Keyboard })
+                }
+                _ => {
+                    // Not for ever: the queue it holds up has an end.
+                    let noise = frame(m.id_of(.Shm), 0, words([1]))
+                    let sent: u64 = 0
+                    while sent < 40000 && w.conn.is_open() {
+                        m.raw(noise, .None)?
+                        sent += 1
+                        if sent % 100 == 0 && (try w.pump(mut out)) is .Err(e) { assert e is .MissingFd { iface: .Keyboard } }
+                    }
+                    assert sent >= 10000 && sent < 12000
+                }
+            }
+        }
+    }
+}
+
+test "a keymap that cannot be used leaves the keyboard working" {
+    provide { Live } {
+        let before = open_fds()?
+        defer expect_open_fds(before)
+        let p = pair()?
+        let w = LayerWindow.from_fd(p.w, WindowOptions {})?
+        defer LayerWindow.close(move w)
+        let m = Mock.new(p.m, modern())
+        defer Mock.close(move m)
+        bring_up(mut w, mut m, 680, 480)?
+        // Shorter than it says, before there has been any other.
+        let short = blood_sys.memory_file(KEYMAP)?
+        defer blood_sys.close_fd(short)
+        let lie = frame(m.id_of(.Keyboard), 0, words([1, KEYMAP.len().to_u32() * 2]))
+        m.raw(lie, .Some(short))?
+        m.focus()?
+        for code in [30u32, 28, 1] { m.key(code, true)?; m.key(code, false)? }
+        let out = settle(mut w, mut m)?
+        // Whatever the system's layout is, these are where they always are.
+        assert out.len() == 3
+        assert out[1] is .Key(k) && k.sym == KEY_RETURN
+        assert out[2] is .Key(k) && k.sym == KEY_ESCAPE
+        // After a good one, a bad one changes nothing.
+        m.send_keymap()?
+        m.raw(lie, .Some(short))?
+        for code in [40u32, 30] { m.key(code, true)?; m.key(code, false)? }
+        assert show_events(settle(mut w, mut m)?) == "key:á"
+    }
+}
+
+test "with no layout at all, the keys that close and choose still do" {
+    assert bare_key(1) == KEY_ESCAPE && bare_key(28) == KEY_RETURN && bare_key(14) == KEY_BACKSPACE
+    assert bare_key(103) == KEY_UP && bare_key(108) == KEY_DOWN && bare_key(30) == 0
+}
+
+test "the pointer gets an arrow each time it comes in" {
     provide { Live } {
         let p = pair()?
         let w = LayerWindow.from_fd(p.w, WindowOptions {})?
         defer LayerWindow.close(move w)
         let m = Mock.new(p.m, modern())
         defer Mock.close(move m)
+        bring_up(mut w, mut m, 680, 480)?
+        for serial in [41u32, 42] {
+            m.event(m.id_of(.Pointer), 0, [serial, m.id_of(.Surface), 0, 0])?
+            settle(mut w, mut m)?
+            assert m.last(.CursorShapeDevice, 1) == [serial, 1]
+        }
+        assert m.count(.CursorShapeManager, 1) == 1
+        // Before the pointer it is for.
+        let from = m.log.len()
+        m.event(m.id_of(.Seat), 0, [2])?
         settle(mut w, mut m)?
-        m.event(m.id_of(.Keyboard), 0, [1, 1])?
+        let gone = [(r.iface, r.op) for r in m.log if r.iface is .CursorShapeDevice | .Pointer && destroys(r.iface, r.op)]
+        assert m.log.len() == from + 2 && gone == [(Iface.CursorShapeDevice, 0u32), (Iface.Pointer, 1u32)]
+        m.event(m.id_of(.Seat), 0, [3])?
+        settle(mut w, mut m)?
+        m.event(m.id_of(.Pointer), 0, [43, m.id_of(.Surface), 0, 0])?
+        settle(mut w, mut m)?
+        assert m.last(.CursorShapeDevice, 1) == [43u32, 1] && m.faults.len() == 0
+    }
+}
+
+test "with every buffer in use, keys and closing go on" {
+    provide { Live } {
+        let p = pair()?
+        let w = LayerWindow.from_fd(p.w, WindowOptions {})?
+        defer LayerWindow.close(move w)
+        let m = Mock.new(p.m, modern())
+        defer Mock.close(move m)
+        // So large that two buffers are all there may be.
+        bring_up(mut w, mut m, 2000, 2000)?
+        m.send_keymap()?
+        m.focus()?
+        for i in 0u32..3 {
+            m.finish_sync(m.last(.Surface, 3)[0])?
+            w.request_frame()
+            settle(mut w, mut m)?
+            if i < 2 { assert w.is_frame_due() && draw(mut w, i)? == (i == 0); settle(mut w, mut m)? }
+            if i == 1 { break }
+        }
+        assert w.is_blocked() && !w.is_frame_due() && w.buffers().count(.Committed) == 2
+        w.request_frame()
+        assert !w.is_frame_due()
+        let began = std.perf.now_ns()
+        m.key(1, true)?
         let out: Vec<WindowEvent> = []
-        assert (try w.pump(mut out)) is .Err(.MissingFd { iface: .Keyboard })
+        w.wait(mut out, 2000)?
+        assert out.len() == 1 && out[0] is .Key(k) && k.sym == KEY_ESCAPE
+        w.hide()?
+        assert std.perf.now_ns() - began < 200_000_000
+        settle(mut w, mut m)?
+        assert w.phase() == .Hidden && w.buffers().live() == 0
+        // The next window starts with nothing to wait for.
+        bring_up(mut w, mut m, 680, 480)?
+        assert !w.is_blocked() && w.phase() == .Mapped && m.faults.len() == 0
+    }
+}
+
+test "sizes nobody can draw are brought within reach" {
+    provide { Live } {
+        let p = pair()?
+        let w = LayerWindow.from_fd(p.w, WindowOptions {})?
+        defer LayerWindow.close(move w)
+        let m = Mock.new(p.m, modern())
+        defer Mock.close(move m)
+        bring_up(mut w, mut m, 680, 480)?
+        let scales = [30u32, 120, 360, 960]
+        for size in [(1u32, 1u32), (8192, 1), (1, 8192), (8192, 8192), (8193, 0), (3000, 2000)] {
+            for scale in scales {
+                m.event(m.id_of(.FractionalScale), 0, [scale])?
+                m.event(m.id_of(.LayerSurface), 0, [9, size.0, size.1])?
+                let shown = m.last(.Surface, 1)[0]
+                if m.kinds.lookup(shown) == Option.Some(Iface.Buffer) { m.event(shown, 0, [])? }
+                let callback = m.last(.Surface, 3)[0]
+                if m.kinds.lookup(callback) == Option.Some(Iface.Callback) { m.finish_sync(callback)? }
+                settle(mut w, mut m)?
+                let f = w.frame_size()
+                assert f.w >= 1 && f.h >= 1 && f.w <= MAX_DIM && f.h <= MAX_DIM
+                assert f.w.to_u64() * f.h.to_u64() * 4 <= MAX_MAPPED_BYTES / 2
+                assert w.is_frame_due() && draw(mut w, 1)?
+                settle(mut w, mut m)?
+            }
+        }
+        assert m.faults.len() == 0
     }
 }
 
@@ -1033,13 +1192,14 @@ test "rapid resizes never pass four buffers, nor write to one in use" {
             settle(mut w, mut m)?
             assert w.buffers().live() <= MAX_SLOTS && w.buffers().mapped_bytes() <= MAX_MAPPED_BYTES
         }
-        assert drawn == 3 && w.is_frame_due()
+        // Nothing to draw into, so drawing is not asked for in vain.
+        assert drawn == 3 && w.is_blocked() && !w.is_frame_due()
         assert w.buffers().count(.Retiring) == 4
         // One release is enough to catch up, at the newest size.
         let first = [r.words[0] for r in m.log if r.iface == .Surface && r.op == 1][0]
         m.event(first, 0, [])?
         settle(mut w, mut m)?
-        assert w.buffers().live() == 3
+        assert w.buffers().live() == 3 && w.is_frame_due()
         assert draw(mut w, 9)?
         settle(mut w, mut m)?
         assert m.last(.ShmPool, 0)[2] == 639
@@ -1129,6 +1289,94 @@ test "a compositor that goes away takes the window with it" {
         w.request_frame()
         assert (try w.pump(mut out)) is .Err(.Protocol { message, .. }) && message == "goodbye"
         assert w.buffers().live() == 0 && w.phase() == .Hidden
-        assert (try w.wait(mut out, 0)) is .Err(.Closed)
+        // And there is nothing left to wait for, however long one would.
+        assert (try w.wait(mut out, -1)) is .Err(.Closed)
+    }
+}
+
+test "a write to nobody ends the connection at once" {
+    provide { Live } {
+        let before = open_fds()?
+        defer expect_open_fds(before)
+        for way in 0..5 {
+            let p = pair()?
+            let w = LayerWindow.from_fd(p.w, WindowOptions {})?
+            defer LayerWindow.close(move w)
+            let m = Mock.new(p.m, modern())
+            defer Mock.close(move m)
+            bring_up(mut w, mut m, 680, 480)?
+            m.finish_sync(m.last(.Surface, 3)[0])?
+            settle(mut w, mut m)?
+            let refusal = words([3, 2])
+            push_text(mut refusal, "goodbye")
+            if way % 2 == 1 { m.raw(frame(1, 0, refusal), .None)? }
+            m.hang_up()
+            let out: Vec<WindowEvent> = []
+            let why = match way {
+                0 | 1 => try { draw(mut w, 1)?; () }
+                2 | 3 => try w.hide()
+                _ => try w.wait(mut out, -1)
+            }
+            if way % 2 == 1 { assert why is .Err(.Protocol { message, .. }) && message == "goodbye" } else { assert why is .Err(.Closed) }
+            assert !w.conn.is_open() && w.phase() == .Hidden && w.buffers().live() == 0
+            assert (try w.show()).is_err()
+        }
+    }
+}
+
+test "how long opening took is told, up to the light" {
+    provide { Live } {
+        let p = pair()?
+        let w = LayerWindow.from_fd(p.w, WindowOptions {})?
+        defer LayerWindow.close(move w)
+        let m = Mock.new(p.m, modern())
+        defer Mock.close(move m)
+        settle(mut w, mut m)?
+        assert w.opening() == Opening {}
+        bring_up(mut w, mut m, 680, 480)?
+        let o = w.opening()
+        assert o.asked_ns > 0 && o.committed_ns > o.asked_ns && o.presented_ns == 0
+        let at = std.perf.now_ns()
+        m.event(m.id_of(.Presentation), 0, [1])?
+        m.event(m.id_of(.PresentationFeedback), 1, [0, (at / 1_000_000_000).to_u32(), (at % 1_000_000_000).to_u32(), 0, 0, 0, 0])?
+        settle(mut w, mut m)?
+        assert w.opening() == Opening { presented_ns: at, ..o }
+        w.hide()?
+        settle(mut w, mut m)?
+        w.show()?
+        assert w.opening().asked_ns > at && w.opening().committed_ns == 0 && w.opening().presented_ns == 0
+    }
+}
+
+test "a window outlives its compositor and starts over with the next" {
+    provide { Live } {
+        let before = open_fds()?
+        defer expect_open_fds(before)
+        let w = LayerWindow.offline(WindowOptions {})?
+        defer LayerWindow.close(move w)
+        assert !w.is_connected() && !w.is_ready() && (try w.show()).is_err()
+        let out: Vec<WindowEvent> = []
+        assert (try w.wait(mut out, -1)) is .Err(.Closed)
+        assert (try w.reconnect("/nonexistent/wayland-1", blood_ipc_sys.Deadline.after_ms(100))) is .Err(.Os { code }) && code == std.os.ENOENT
+        for round in 0..4 {
+            let p = pair()?
+            w.adopt(p.w)?
+            // Not the same things in the same order each time.
+            let m = Mock.new(p.m, if round % 2 == 0 { modern() } else { plain() })
+            defer Mock.close(move m)
+            bring_up(mut w, mut m, 680, 480)?
+            m.send_keymap()?
+            m.focus()?
+            m.key(30, true)?
+            m.event(m.id_of(.Pointer), 0, [1, m.id_of(.Surface), 256, 256])?
+            assert show_events(settle(mut w, mut m)?) == "key:a move:1,1"
+            assert w.phase() == .Mapped && w.is_repeating() && m.faults.len() == 0
+            // Going away at any point: up, going down, or down.
+            if round >= 1 { w.hide()? }
+            if round >= 2 { settle(mut w, mut m)? }
+            m.hang_up()
+            assert (try w.wait(mut out, 1000)).is_err()
+            assert !w.is_connected() && w.phase() == .Hidden && !w.is_repeating() && w.buffers().live() == 0
+        }
     }
 }

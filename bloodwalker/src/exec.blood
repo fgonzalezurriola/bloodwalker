@@ -10,6 +10,9 @@ pub enum LaunchError {
     BadT3Program { path: str }
     Spawn { program: str, code: i32 }
     Window { why: NiriError }
+    /// The clip is no longer in the history, or cannot be read.
+    NoClip
+    NoDaemon { code: i32 }
 }
 
 pub fn LaunchError.message(e: LaunchError) -> str {
@@ -20,6 +23,8 @@ pub fn LaunchError.message(e: LaunchError) -> str {
         .BadT3Program { path } => "not an absolute path to an executable file: $path (set --t3-bin)"
         .Spawn { program, code } => "could not start $program: ${std.os.Errno { code }.message()}"
         .Window { why } => why.message()
+        .NoClip => "that is no longer in the clipboard's history"
+        .NoDaemon { code } => "the daemon did not answer: ${std.os.Errno { code }.message()}"
     }
 }
 
@@ -76,6 +81,16 @@ pub fn Plan.start(p: Plan) -> i32 needs { blood_ipc_sys.Ipc } fails { LaunchErro
     }
 }
 
+/// As `start`, with `input` for the program to read. `input` is closed here either way.
+pub fn Plan.start_reading(p: Plan, move input: blood_ipc_sys.Input) -> i32 needs { blood_ipc_sys.Ipc } fails { LaunchError } {
+    let started = try blood_ipc_sys.spawn_reading(p.program, p.argv, input)
+    input.close()
+    match started {
+        .Ok(pid) => pid
+        .Err(std.os.Errno { code }) => fail .Spawn { program: p.program.clone(), code }
+    }
+}
+
 /// The T3 Code window to bring forward: the one focused last, or the only one.
 /// `.None` when there is none, or when several give no hint which was used last.
 pub fn pick_existing(windows: Vec<NiriWindow>) -> Option<u64> {
@@ -121,8 +136,9 @@ pub enum Activation {
 const COLD_POLL_MS: i64 = 100
 const COLD_LIMIT_MS: u64 = 4000
 
-/// Opens a `t3code://` link and brings T3 Code forward.
-pub fn open_thread(plan: Plan, socket: str) -> Activation needs { blood_ipc_sys.Ipc, std.sys.Clock } fails { LaunchError } {
+/// Opens a `t3code://` link and brings T3 Code forward. While waiting for its window it stops as
+/// soon as `is_over` says that something else was asked for.
+pub fn open_thread(plan: Plan, socket: str, is_over: () -> bool) -> Activation needs { blood_ipc_sys.Ipc, std.sys.Clock } fails { LaunchError } {
     let asked = try list_windows(socket)
     plan.start()?
     let .Ok(before) = asked else { return .NoCompositor }
@@ -132,7 +148,7 @@ pub fn open_thread(plan: Plan, socket: str) -> Activation needs { blood_ipc_sys.
         return .Focused { id }
     }
     let limit = blood_ipc_sys.Deadline.after_ms(COLD_LIMIT_MS)
-    while limit.left_ms() > 0 {
+    while limit.left_ms() > 0 && !is_over() {
         std.sys.Clock.sleep(std.time.millis(COLD_POLL_MS))
         let now = list_windows(socket) catch {
             // One late answer is no reason to stop waiting.

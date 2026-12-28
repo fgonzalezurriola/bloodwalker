@@ -37,3 +37,38 @@ pub fn sample_entries() -> Vec<Entry> {
         sample_app("Zathura", "A minimalistic document viewer", "pdf")
     ]
 }
+
+/// The moment that the made-up entries are seen at.
+pub const SAMPLE_NOW: i64 = 1_800_000_000
+
+priv fn sample_clip(n: u64, age: i64, is_pinned: bool, text: str) -> Entry {
+    let store = ClipStore { clips: [Clip { id: "sample-$n", is_image: false, at: SAMPLE_NOW - age, is_pinned, mime: "text/plain", payload: text.clone() }] }
+    let e = store.text_entry(0)
+    e.recency = (100 - n).to_u32()
+    e
+}
+
+/// A made-up clipboard, with one picture that cannot be read.
+pub fn sample_clips() -> Vec<Entry> {
+    let image = Entry {
+        id: "clip:sample-3", kind: .Clipboard, title: "Image", subtitle: "PNG, 412 KB", keywords: "image picture png", stamp: SAMPLE_NOW - 7500
+        recency: 97, action: .CopyClip { id: "sample-3" }
+    }
+    [
+        sample_clip(1, 12, false, "~/.blood/bin/blood test --release")
+        sample_clip(2, 260, false, "Přílišně žluťoučký kůň\nani řádek navíc\n\ttab a ñandú")
+        image
+        sample_clip(4, 8000, false, "https://wayland.app/protocols/wlr-layer-shell-unstable-v1#zwlr_layer_surface_v1:event:configure")
+        sample_clip(5, 90000, true, "fn main() -> u8 {\n    0\n}")
+        sample_clip(6, 260000, false, "git commit --amend --no-edit")
+        sample_clip(7, 400000, true, "Francouzská 12, 120 00 Praha 2")
+    ]
+}
+
+/// Everything made up, of every kind.
+pub fn all_samples() -> Vec<Entry> {
+    let all = sample_entries()
+    for e in move sample_clips() { all.push(e) }
+    for e in move system_entries() { all.push(e) }
+    all
+}

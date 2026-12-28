@@ -56,6 +56,13 @@ pub const MAX_ICON_SIDE: u32 = 256
 /// The most an icon may inflate to.
 pub const MAX_ICON_BYTES: u64 = 2097152
 
+/// How large a picture may be, on either side and inflated.
+@derive(Copy)
+pub struct PngLimits { pub side: u32 = MAX_ICON_SIDE, pub bytes: u64 = MAX_ICON_BYTES }
+
+/// For pictures of a whole screen, which are only read to be made small.
+const PICTURE_LIMITS: PngLimits = PngLimits { side: 8192, bytes: 67108864 }
+
 @derive(Copy, Eq, Show)
 pub enum PngError {
     NotPng
@@ -63,7 +70,7 @@ pub enum PngError {
     Malformed
     /// Valid, but interlaced or of a kind this decoder does not know.
     Unsupported
-    /// Past `MAX_ICON_SIDE` or `MAX_ICON_BYTES`.
+    /// Past the limits.
     TooLarge
 }
 
@@ -83,18 +90,29 @@ priv fn channels(kind: u32, depth: u32) -> u32 {
     }
 }
 
-priv fn read_header(body: [u8]) -> Header fails { PngError } {
+priv fn read_header(body: [u8], limits: PngLimits) -> Header fails { PngError } {
     if body.len() != 13 { fail .Malformed }
     let h = Header { w: std.bytes.load_u32_be(body, 0), h: std.bytes.load_u32_be(body, 4), depth: body[8].to_u32(), kind: body[9].to_u32() }
     if h.w == 0 || h.h == 0 || channels(h.kind, h.depth) == 0 || body[10] != 0 || body[11] != 0 || body[12] > 1 { fail .Malformed }
-    if h.w > MAX_ICON_SIDE || h.h > MAX_ICON_SIDE { fail .TooLarge }
+    if h.w > limits.side || h.h > limits.side { fail .TooLarge }
     if body[12] == 1 { fail .Unsupported }
     h
 }
 
-/// Reads a PNG of at most 256 by 256 pixels. The size is checked before anything is inflated, and
+/// Reads a PNG of at most 256 by 256 pixels, as icons are.
+pub fn decode_png(file: [u8]) -> Image fails { PngError } { decode_within(file, PngLimits {})? }
+
+/// A small copy of a PNG, itself a PNG, with no side longer than `side`.
+pub fn thumbnail_png(file: [u8], side: u32) -> std.bytes.Bytes fails { PngError } requires side > 0 && side <= MAX_SIDE {
+    let small = decode_within(file, PICTURE_LIMITS)?.within(side)
+    let c = Canvas.new(small.w, small.h)
+    c.px = small.px
+    encode_png(c)
+}
+
+/// Reads a PNG of a size within `limits`. The size is checked before anything is inflated, and
 /// inflating stops at exactly what a picture of that size takes.
-pub fn decode_png(file: [u8]) -> Image fails { PngError } {
+priv fn decode_within(file: [u8], limits: PngLimits) -> Image fails { PngError } {
     if file.len() < 8 || std.bytes.cmp(file[0..8], SIGNATURE) != .Equal { fail .NotPng }
     let header: Option<Header> = .None
     let packed = std.bytes.Bytes.new()
@@ -112,7 +130,7 @@ pub fn decode_png(file: [u8]) -> Image fails { PngError } {
         let word = std.bytes.load_u32_be(kind, 0)
         if header is .None {
             if word != IHDR { fail .Malformed }
-            header = .Some(read_header(body)?)
+            header = .Some(read_header(body, limits)?)
             continue
         }
         if word == IEND { break }
@@ -131,7 +149,7 @@ pub fn decode_png(file: [u8]) -> Image fails { PngError } {
     if h.kind == 3 && palette.len() == 0 { fail .Malformed }
     let row = (h.w * channels(h.kind, h.depth) * h.depth + 7) / 8
     let want = (row.to_u64() + 1) * h.h.to_u64()
-    if want > MAX_ICON_BYTES { fail .TooLarge }
+    if want > limits.bytes { fail .TooLarge }
     let raw = std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options { max_out: want, size_hint: want }) catch {
         std.compress.deflate.Error.OutputTooLarge => fail .TooLarge
         _ => fail .Malformed
@@ -223,6 +241,13 @@ priv fn is_clear(clear: Vec<u8>, samples: [u32]) -> bool {
 
 @inline
 priv fn pack(a: u32, r: u32, g: u32, b: u32) -> Color { Color { argb: (a << 24) | (r << 16) | (g << 8) | b } }
+
+/// The picture no longer than `side` on either side, keeping its shape. A smaller one stays as it is.
+pub fn Image.within(m: Image, side: u32) -> Image requires side > 0 && m.w > 0 && m.h > 0 {
+    let long = std.num.max(m.w, m.h)
+    let to = std.num.min(long, side)
+    m.scaled(std.num.max(m.w * to / long, 1), std.num.max(m.h * to / long, 1))
+}
 
 /// The picture at another size, each pixel the average of the area it covers.
 pub fn Image.scaled(m: Image, w: u32, h: u32) -> Image requires w > 0 && h > 0 && m.w > 0 && m.h > 0 {

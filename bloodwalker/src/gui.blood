@@ -36,15 +36,26 @@ pub struct StillOptions {
     pub h: u32 = blood_wayland.DEFAULT_H
     pub scale_120: u32 = 120
     pub select: u64 = 0
+    pub mode: Mode = .All
+    /// Unix seconds that ages are counted from.
+    pub now: i64 = 0
+    /// Presses Enter once, to show what it asks.
+    pub is_entered: bool = false
 }
+
+/// More pixels than a still may have, though each side alone is allowed.
+const MAX_STILL_PIXELS: u64 = 33554432
 
 /// Draws the launcher as the window would show it, without a compositor.
 pub fn render_still(move snapshot: Snapshot, query: str, o: StillOptions, session: Session) -> Still needs { blood_sys.Font, std.sys.Fs } fails { DisplayError } {
+    let layout = blood_ui.Layout.compute(o.w, o.h, o.scale_120)
+    if layout.card.w().to_u64() * layout.card.h().to_u64() > MAX_STILL_PIXELS { fail DisplayError { why: "a picture that large is not drawn" } }
     let r = open_renderer(session)?
     defer blood_ui.Renderer.close(move r)
-    let l = Launcher.new(move snapshot, query)
-    l.set_visible(blood_ui.Layout.compute(o.w, o.h, o.scale_120).visible)
+    let l = Launcher.new(move snapshot, query, o.mode, o.now)
+    l.set_visible(layout.visible)
     l.step(o.select.to_i64())
+    if o.is_entered { l.on_key(KEY_RETURN, blood_sys.Modifiers.from_bits(0), "") }
     let view = l.view()
     let began = std.perf.now_ns()
     r.draw(view, o.w, o.h, o.scale_120)
@@ -58,15 +69,44 @@ const READY_MS: u64 = 2000
 const HIDDEN_MS: u64 = 500
 
 /// What the user chose, once the window has gone.
-pub struct Chosen { pub id: str, pub title: str, pub action: Prepared }
+pub struct Chosen { pub entry: Entry, pub action: Prepared }
 
-/// What reading the providers came to.
-pub struct Gathered { pub snapshot: Snapshot, pub notes: Vec<str> }
+/// What an event in the window asks for. `.None` when the window has gone.
+pub fn Launcher.on_event(mut l: Launcher, layout: blood_ui.Layout, e: blood_wayland.WindowEvent) -> Option<Outcome> {
+    .Some(match e {
+        .Key(k) => l.on_key(k.sym, k.mods, k.text)
+        .PointerMoved { x, y } => l.hover(layout.row_at(x, y))
+        .PointerLeft => l.hover(.None)
+        .Clicked { x, y } => if layout.row_at(x, y) is .Some(slot) { l.open_row(slot) } else { .Idle }
+        .Scrolled { steps_120 } => l.on_scroll(steps_120)
+        .Dismissed(_) => return .None
+    })
+}
+
+/// Draws the launcher at the size the window has, and shows it. False when no buffer was free: the
+/// window asks for the frame again when one is.
+pub fn draw_window(mut w: blood_wayland.LayerWindow, mut r: blood_ui.Renderer, mut l: Launcher, mut layout: blood_ui.Layout) -> bool
+    needs { blood_sys.Font, blood_sys.WlOs, blood_sys.Xkb, std.sys.Fs } fails { blood_wayland.WireError } {
+    let size = w.frame_size()
+    l.set_visible(blood_ui.Layout.compute(size.logical_w, size.logical_h, size.scale_120).visible)
+    layout = r.draw(l.view(), size.logical_w, size.logical_h, size.scale_120)
+    w.present(r.canvas.px)?
+}
+
+/// What to do before the launcher can be up again, for the keys that change the clipboard.
+pub fn change_clip(o: Outcome, l: Launcher, session: Session) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(dir) = clip_dir(session) else { return }
+    match o {
+        .Pin { entry } => if l.snapshot.entries[entry].action is .CopyClip { id } { let _ = toggle_pin(dir, id)? }
+        .Delete { entry } => if l.snapshot.entries[entry].action is .CopyClip { id } { let _ = delete_clip(dir, id)? }
+        _ => {}
+    }
+}
 
 /// Shows the launcher and lets the user choose. `.None` when they did not. The window is up before
 /// `gather` runs, and is gone from the screen before this returns.
-pub fn choose(query: str, t3_bin: str, session: Session, gather: () -> Snapshot from { gather }) -> Option<Chosen>
-    needs { blood_ipc_sys.Ipc, blood_sys.Font, blood_sys.WlOs, blood_sys.Xkb, std.sys.Fs } fails { DisplayError } {
+pub fn choose(query: str, mode: Mode, t3_bin: str, session: Session, gather: () -> Snapshot from { gather }) -> Option<Chosen>
+    needs { blood_ipc_sys.Ipc, blood_sys.Font, blood_sys.WlOs, blood_sys.Xkb, std.sys.Clock, std.sys.Fs } fails { DisplayError } {
     if session.wayland_socket.len() == 0 { fail DisplayError { why: "no wayland session (WAYLAND_DISPLAY is not set)" } }
     let deadline = blood_ipc_sys.Deadline.after_ms(READY_MS)
     let w = blood_wayland.LayerWindow.connect(session.wayland_socket, blood_wayland.WindowOptions {}, deadline) catch { e => fail from_wire(e) }
@@ -74,41 +114,34 @@ pub fn choose(query: str, t3_bin: str, session: Session, gather: () -> Snapshot 
     try { w.wait_ready(deadline)?; w.show()? } catch { e => fail from_wire(e) }
     let r = open_renderer(session)?
     defer blood_ui.Renderer.close(move r)
-    let l = Launcher.new(gather(), query)
-    run_window(mut w, mut r, mut l, t3_bin, session) catch { e => fail from_wire(e) }
+    let l = Launcher.new(gather(), query, mode, unix_now())
+    run_window(mut w, mut r, mut l, t3_bin, session, gather) catch { e => fail from_wire(e) }
 }
 
-priv fn run_window(mut w: blood_wayland.LayerWindow, mut r: blood_ui.Renderer, mut l: Launcher, t3_bin: str, session: Session) -> Option<Chosen>
-    needs { blood_ipc_sys.Ipc, blood_sys.Font, blood_sys.WlOs, blood_sys.Xkb, std.sys.Fs } fails { blood_wayland.WireError } {
+priv fn run_window(mut w: blood_wayland.LayerWindow, mut r: blood_ui.Renderer, mut l: Launcher, t3_bin: str, session: Session, gather: () -> Snapshot from { gather }) -> Option<Chosen>
+    needs { blood_ipc_sys.Ipc, blood_sys.Font, blood_sys.WlOs, blood_sys.Xkb, std.sys.Clock, std.sys.Fs } fails { blood_wayland.WireError } {
     let events: Vec<blood_wayland.WindowEvent> = []
     let layout = blood_ui.Layout.compute(blood_wayland.DEFAULT_W, blood_wayland.DEFAULT_H, 120)
     loop {
-        if w.is_frame_due() {
-            let size = w.frame_size()
-            l.set_visible(blood_ui.Layout.compute(size.logical_w, size.logical_h, size.scale_120).visible)
-            layout = r.draw(l.view(), size.logical_w, size.logical_h, size.scale_120)
-            // When no buffer is free the frame stays due, and a release ends the wait below.
-            w.present(r.canvas.px)?
-        }
+        if w.is_frame_due() { draw_window(mut w, mut r, mut l, mut layout)? }
         events.clear()
         w.wait(mut events, -1)?
         for e in events {
-            let outcome: Outcome = match e {
-                .Key(k) => l.on_key(k.sym, k.mods, k.text)
-                .PointerMoved { x, y } => l.hover(layout.row_at(x, y))
-                .PointerLeft => l.hover(.None)
-                .Clicked { x, y } => if layout.row_at(x, y) is .Some(slot) { l.open_row(slot) } else { .Idle }
-                .Scrolled { steps_120 } => l.on_scroll(steps_120)
-                .Dismissed(_) => return .None
-            }
+            let .Some(outcome) = l.on_event(layout, e) else { return .None }
             match outcome {
                 .Idle => {}
                 .Redraw => w.request_frame()
                 .Cut => { w.reset_compose(); w.request_frame() }
                 .Close => { w.hide()?; w.wait_hidden(blood_ipc_sys.Deadline.after_ms(HIDDEN_MS))?; return .None }
-                .Open { entry } => {
-                    let chosen = try prepare(l.snapshot.entries[entry], t3_bin, session)
-                    match move chosen {
+                .Pin { .. } | .Delete { .. } => {
+                    change_clip(outcome, l, session) catch { std.sys.IoError { kind, path } => l.problem = "$path: ${kind.message()}" }
+                    l.replace(gather(), unix_now())
+                    w.request_frame()
+                }
+                .Open { .. } | .OpenAnswer => {
+                    let .Some(entry) = l.chosen(outcome) else { continue }
+                    let prepared = try prepare(entry, t3_bin, session)
+                    match move prepared {
                         // Still up: the user can read why and choose again.
                         .Err(why) => { l.problem = why.message(); w.request_frame() }
                         .Ok(action) => {
@@ -116,8 +149,7 @@ priv fn run_window(mut w: blood_wayland.LayerWindow, mut r: blood_ui.Renderer, m
                             // starts next take it.
                             w.hide()?
                             w.wait_hidden(blood_ipc_sys.Deadline.after_ms(HIDDEN_MS))?
-                            let picked: view Entry = l.snapshot.entries[entry]
-                            return .Some(Chosen { id: picked.id.clone(), title: picked.title.clone(), action })
+                            return .Some(Chosen { entry, action })
                         }
                     }
                 }

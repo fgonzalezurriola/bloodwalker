@@ -1,0 +1,34 @@
+namespace bloodwalker
+
+priv fn run_program(move argv: Vec<str>) -> Action { .Launch { argv, cwd: "", terminal: false } }
+
+/// What the launcher can do by itself. Those that end the session have a question to be answered
+/// first.
+pub fn system_entries() -> Vec<Entry> {
+    [
+        Entry {
+            id: "sys:lock", kind: .System, title: "Lock Screen", subtitle: "Ask for the password to go on", keywords: "session password away"
+            icon: "lock", action: run_program(["noctalia", "msg", "session", "lock"])
+        }
+        Entry {
+            id: "sys:overview", kind: .System, title: "Toggle Overview", subtitle: "Show every workspace and window", keywords: "niri workspaces expose"
+            icon: "overview", action: .ToggleOverview
+        }
+        Entry {
+            id: "sys:reload", kind: .System, title: "Reload Bloodwalker", subtitle: "Read applications, threads and the clipboard again", keywords: "refresh restart bloodwalker"
+            icon: "reload", action: .Reload
+        }
+        Entry {
+            id: "sys:suspend", kind: .System, title: "Suspend", subtitle: "Sleep until woken", keywords: "sleep standby power"
+            icon: "suspend", confirm: "Suspend", action: run_program(["systemctl", "suspend"])
+        }
+        Entry {
+            id: "sys:reboot", kind: .System, title: "Reboot", subtitle: "Close everything and start again", keywords: "restart power"
+            icon: "reboot", confirm: "Reboot", action: run_program(["systemctl", "reboot"])
+        }
+        Entry {
+            id: "sys:shutdown", kind: .System, title: "Shutdown", subtitle: "Close everything and power off", keywords: "power off halt turn"
+            icon: "shutdown", confirm: "Shutdown", action: run_program(["systemctl", "poweroff"])
+        }
+    ]
+}

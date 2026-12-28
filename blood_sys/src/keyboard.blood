@@ -4,6 +4,7 @@ namespace blood_sys
 pub shareable extern service Xkb {
     priv fn create(mut out: u64) -> i32 = "bw_xkb_new"
     priv fn load_keymap(kb: u64, fd: i32, size: u32, format: u32) -> i32 = "bw_xkb_load_keymap"
+    priv fn load_default(kb: u64) -> i32 = "bw_xkb_load_default"
     priv fn update_modifiers(kb: u64, depressed: u32, latched: u32, locked: u32, group: u32) = "bw_xkb_update_modifiers"
     priv fn key(kb: u64, code: u32, pressed: i32, mut text: [u8], @ptr mut out: [u32]) -> i32 = "bw_xkb_key"
     priv fn reset_compose(kb: u64) = "bw_xkb_reset_compose"
@@ -60,6 +61,9 @@ pub fn Keyboard.close(move k: Keyboard) needs { Xkb } {
 pub fn Keyboard.load_keymap(mut k: Keyboard, fd: i32, size: u32, format: u32) needs { Xkb } fails { std.os.Errno } {
     check_os(Xkb.load_keymap(k.handle, fd, size, format))?
 }
+
+/// Replaces the layout with the system's default one, for when the compositor's cannot be used.
+pub fn Keyboard.load_default(mut k: Keyboard) needs { Xkb } fails { std.os.Errno } { check_os(Xkb.load_default(k.handle))? }
 
 /// Takes over the state the compositor reports in `wl_keyboard.modifiers`.
 pub fn Keyboard.update_modifiers(mut k: Keyboard, depressed: u32, latched: u32, locked: u32, group: u32) needs { Xkb } {

@@ -1,0 +1,359 @@
+namespace blood_ipc_sys
+
+/// What a process that stays needs of the system, in `csrc/bw_ipc.c` too. Each call returns 0 or a
+/// positive errno. Provide it at the root; everything else goes through the types below.
+pub shareable extern service Resident {
+    priv fn check_dir(path: [u8]) -> i32 = "bw_check_runtime_dir"
+    priv fn lock(path: [u8], mut fd: i32) -> i32 = "bw_lock"
+    priv fn clear_socket(path: [u8]) -> i32 = "bw_clear_socket"
+    priv fn socket_id(path: [u8], @ptr mut out: [i64]) -> i32 = "bw_socket_id"
+    priv fn unlink_socket(path: [u8], dev: i64, ino: i64) -> i32 = "bw_unlink_socket"
+    priv fn listen(path: [u8], backlog: i32, mut fd: i32) -> i32 = "bw_listen"
+    priv fn accept(listener: i32, mut fd: i32) -> i32 = "bw_accept"
+    priv fn check_peer(fd: i32) -> i32 = "bw_check_peer"
+    priv fn recv(fd: i32, mut buf: [u8], mut n: u64) -> i32 = "bw_recv"
+    priv fn send(fd: i32, buf: [u8], mut n: u64) -> i32 = "bw_send"
+    priv fn read(fd: i32, mut buf: [u8], mut n: u64) -> i32 = "bw_read"
+    priv fn close(fd: i32) -> i32 = "bw_close"
+    priv fn signals(mut fd: i32) -> i32 = "bw_signals"
+    priv fn next_signal(fd: i32, mut signal: i32) -> i32 = "bw_next_signal"
+    priv fn event(mut fd: i32) -> i32 = "bw_event"
+    priv fn event_raise(fd: i32) -> i32 = "bw_event_raise"
+    priv fn watch(mut fd: i32) -> i32 = "bw_watch"
+    priv fn watch_dir(fd: i32, path: [u8], mut id: i32) -> i32 = "bw_watch_dir"
+    priv fn unwatch(fd: i32, id: i32) -> i32 = "bw_unwatch"
+    priv fn resident_kib(mut out: u64) -> i32 = "bw_resident_kib"
+}
+
+pub const SOCKET_NAME: str = "bloodwalker.sock"
+pub const LOCK_NAME: str = "bloodwalker.lock"
+
+priv fn shut(fd: i32) needs { Resident } { let _ = Resident.close(fd) }
+
+/// Memory of this process in RAM, in KiB; 0 when the system does not say.
+pub fn resident_kib() -> u64 needs { Resident } {
+    let kib: u64 = 0
+    if Resident.resident_kib(mut kib) == 0 { kib } else { 0 }
+}
+
+/// Signals as something to poll. Give it back with `close`.
+pub linear struct Signals { priv fd: i32 }
+
+/// Holds back SIGTERM, SIGINT and SIGCHLD from now on. Threads inherit that, so call it first.
+pub fn Signals.open() -> Signals needs { Resident } fails { std.os.Errno } {
+    let fd: i32 = -1
+    check(Resident.signals(mut fd))?
+    Signals { fd }
+}
+
+pub fn Signals.fd(s: Signals) -> i32 { s.fd }
+
+@derive(Copy, Eq, Show)
+pub enum Signal { Child, Stop }
+
+/// The next one that has arrived.
+pub fn Signals.next(s: Signals) -> Option<Signal> needs { Resident } {
+    let n: i32 = 0
+    if Resident.next_signal(s.fd, mut n) != 0 || n == 0 { return .None }
+    .Some(if n == SIGCHLD { .Child } else { .Stop })
+}
+
+pub fn Signals.close(move s: Signals) needs { Resident } {
+    let Signals { fd } = move s
+    shut(fd)
+}
+
+const SIGCHLD: i32 = 17
+
+/// Wakes a poll from another thread. Give it back with `close`.
+pub linear struct Event { priv fd: i32 }
+
+pub fn Event.open() -> Event needs { Resident } fails { std.os.Errno } {
+    let fd: i32 = -1
+    check(Resident.event(mut fd))?
+    Event { fd }
+}
+
+pub fn Event.fd(e: Event) -> i32 { e.fd }
+
+/// What another thread needs to raise it. Of no use once the event is closed.
+pub fn Event.bell(e: Event) -> Bell { Bell { fd: e.fd } }
+
+@derive(Copy)
+pub struct Bell { priv fd: i32 }
+
+/// Ends the poll that waits for the bell's event, or the next one.
+pub fn Bell.ring(b: Bell) needs { Resident } { let _ = Resident.event_raise(b.fd) }
+
+/// Puts it back to rest, however often it was raised.
+pub fn Event.lower(e: Event) needs { Resident } {
+    let count: [u8; 8] = [0; 8]
+    let n: u64 = 0
+    let _ = Resident.read(e.fd, mut count, mut n)
+}
+
+pub fn Event.close(move e: Event) needs { Resident } {
+    let Event { fd } = move e
+    shut(fd)
+}
+
+/// Something that happened in a watched directory.
+@derive(Eq, Show)
+pub struct Change {
+    /// What `Watch.add` returned for the directory, or -1 when changes were lost and anything may
+    /// have happened.
+    pub dir: i32
+    /// The file or directory inside it; empty when it is about the watched directory itself.
+    pub name: str = ""
+    pub is_dir: bool = false
+    /// The directory is gone, or is elsewhere now, and is not watched any more.
+    pub ended: bool = false
+}
+
+/// Tells of changes in directories. Give it back with `close`.
+pub linear struct Watch { priv fd: i32 }
+
+pub fn Watch.open() -> Watch needs { Resident } fails { std.os.Errno } {
+    let fd: i32 = -1
+    check(Resident.watch(mut fd))?
+    Watch { fd }
+}
+
+pub fn Watch.fd(w: Watch) -> i32 { w.fd }
+
+/// Watches the directory at `path`, but not those inside. The same directory has the same id.
+pub fn Watch.add(w: Watch, path: str) -> i32 needs { Resident } fails { std.os.Errno } {
+    let id: i32 = -1
+    check(Resident.watch_dir(w.fd, path, mut id))?
+    id
+}
+
+pub fn Watch.remove(w: Watch, id: i32) needs { Resident } { let _ = Resident.unwatch(w.fd, id) }
+
+pub fn Watch.close(move w: Watch) needs { Resident } {
+    let Watch { fd } = move w
+    shut(fd)
+}
+
+const WATCH_BUFFER: u64 = 16384
+const IN_DELETE_SELF: u32 = 0x400
+const IN_MOVE_SELF: u32 = 0x800
+const IN_Q_OVERFLOW: u32 = 0x4000
+const IN_IGNORED: u32 = 0x8000
+const IN_ISDIR: u32 = 0x4000_0000
+
+/// Everything that has happened since the last call, without waiting.
+pub fn Watch.changes(w: Watch) -> Vec<Change> needs { Resident } {
+    let out: Vec<Change> = []
+    let buf = std.bytes.Bytes.zeroed(WATCH_BUFFER)
+    loop {
+        let n: u64 = 0
+        let into: [u8] = buf.slice_mut(0, WATCH_BUFFER)
+        if Resident.read(w.fd, mut into, mut n) != 0 || n == 0 { return out }
+        read_changes(buf.view_range(0, n), mut out)
+    }
+}
+
+/// Reads `struct inotify_event`s. What does not fit its own length ends the list.
+priv fn read_changes(bytes: [u8], mut out: Vec<Change>) {
+    let at: u64 = 0
+    while bytes.len() - at >= 16 {
+        let mask = std.bytes.load_u32_le(bytes, at + 4)
+        let len = std.bytes.load_u32_le(bytes, at + 12).to_u64()
+        if len > bytes.len() - at - 16 { return }
+        let padded: [u8] = bytes[at + 16..at + 16 + len]
+        let name = std.text.from_utf8_lossy(padded[0..std.bytes.find_byte(padded, 0, len, 0)])
+        let dir = if mask & IN_Q_OVERFLOW != 0 { -1 } else { std.bytes.load_u32_le(bytes, at).cast_signed() }
+        out.push(Change { dir, name, is_dir: mask & IN_ISDIR != 0, ended: mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED) != 0 })
+        at += 16 + len
+    }
+}
+
+/// Why there is no server.
+pub enum ServerError {
+    /// Another process is serving already.
+    Taken
+    Os { path: str, code: i32 }
+}
+
+pub fn ServerError.message(e: ServerError) -> str {
+    match e {
+        .Taken => "another bloodwalkerd is running"
+        .Os { path, code } => "$path: ${std.os.Errno { code }.message()}"
+    }
+}
+
+pub const MAX_CLIENTS: u64 = 16
+/// The longest command, without its newline.
+pub const MAX_COMMAND: u64 = 4096
+/// How long a client has to finish a command, or to take its answer.
+pub const CLIENT_TIME_MS: u64 = 500
+/// Answers a client has not taken yet. One that lets more pile up is dropped.
+const MAX_UNSENT: u64 = 65536
+/// How long to leave new clients waiting after the system had no room for one.
+const PAUSE_MS: u64 = 100
+
+struct Client {
+    id: u64
+    fd: i32
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    until: Deadline
+    /// It sends nothing more, or nothing more is read. It still gets its answers.
+    ended: bool
+    /// It cannot be reached, or does not listen.
+    gone: bool
+}
+
+/// One command, for `reply` to answer.
+pub struct Request { pub client: u64, pub line: str }
+
+/// The only listener on this user's socket, and its clients. No call waits, so a client that is
+/// slow or silent holds up nobody. Give it back with `close`.
+pub linear struct Server {
+    priv lock: i32
+    priv listener: i32
+    priv path: str
+    priv dev: i64
+    priv ino: i64
+    priv clients: Vec<Client>
+    priv next: u64
+    priv paused: Option<Deadline>
+}
+
+/// Takes the lock in `runtime_dir`, clears away a socket nobody answers and listens in its place.
+pub fn Server.open(runtime_dir: str) -> Server needs { Resident } fails { ServerError } {
+    try_at(runtime_dir, Resident.check_dir(runtime_dir))?
+    let lock_path = std.path.join(runtime_dir, LOCK_NAME)
+    let lock: i32 = -1
+    let code = Resident.lock(lock_path, mut lock)
+    if code == std.os.EAGAIN { fail .Taken }
+    try_at(lock_path, code)?
+    errdefer shut(lock)
+    let path = std.path.join(runtime_dir, SOCKET_NAME)
+    try_at(path, Resident.clear_socket(path))?
+    let listener: i32 = -1
+    try_at(path, Resident.listen(path, MAX_CLIENTS.to_i32(), mut listener))?
+    errdefer shut(listener)
+    let id: [i64; 2] = [0, 0]
+    try_at(path, Resident.socket_id(path, mut id))?
+    Server { lock, listener, path, dev: id[0], ino: id[1], clients: [], next: 1, paused: .None }
+}
+
+priv fn try_at(path: str, code: i32) fails { ServerError } { if code != 0 { fail .Os { path: path.clone(), code } } }
+
+/// Drops every client, and removes the socket if it is still ours. The lock goes last, and its file
+/// stays.
+pub fn Server.close(move s: Server) needs { Resident } {
+    let Server { lock, listener, path, dev, ino, clients, .. } = move s
+    for c in clients { shut(c.fd) }
+    let _ = Resident.unlink_socket(path, dev, ino)
+    shut(listener)
+    shut(lock)
+}
+
+pub fn Server.client_count(s: Server) -> u64 { s.clients.len() }
+
+/// Adds what to poll for. With every place taken, new clients wait their turn unseen.
+pub fn Server.interest(s: Server, mut fds: Vec<i32>, mut events: Vec<i32>) {
+    if s.clients.len() < MAX_CLIENTS && s.paused is .None { fds.push(s.listener); events.push(POLLIN) }
+    for c in s.clients {
+        fds.push(c.fd)
+        events.push((if c.ended { 0 } else { POLLIN }) | (if c.tx.is_empty() { 0 } else { POLLOUT }))
+    }
+}
+
+/// How long until `serve` has something to do by itself, or -1.
+pub fn Server.timeout_ms(s: Server) -> i32 {
+    let least: i32 = if s.paused is .Some(p) { p.left_ms() } else { -1 }
+    for c in s.clients { let left = c.until.left_ms(); if least < 0 || left < least { least = left } }
+    least
+}
+
+/// Takes new clients, reads what has arrived, sends what is left to send and drops who is done or
+/// out of time. Adds each whole command to `out`; answer them all before the next call.
+pub fn Server.serve(mut s: Server, mut out: Vec<Request>) needs { Resident } {
+    if s.paused is .Some(p) && p.left_ms() == 0 { s.paused = .None }
+    let i: u64 = 0
+    while i < s.clients.len() {
+        s.clients[i].send_more()
+        if !s.clients[i].is_done() { i += 1; continue }
+        shut(s.clients[i].fd)
+        let _ = s.clients.try_remove(i)
+    }
+    s.take_clients()
+    for c in mut s.clients { c.read(mut out) }
+}
+
+fn Client.is_done(c: Client) -> bool { c.gone || (c.ended && c.tx.is_empty()) || c.until.left_ms() == 0 }
+
+fn Server.take_clients(mut s: Server) needs { Resident } {
+    while s.clients.len() < MAX_CLIENTS && s.paused is .None {
+        let fd: i32 = -1
+        let code = Resident.accept(s.listener, mut fd)
+        if code == std.os.EAGAIN { return }
+        // Out of descriptors, most likely. The listener stays readable, so asking again at once
+        // would only spin.
+        if code != 0 { s.paused = .Some(Deadline.after_ms(PAUSE_MS)); return }
+        if Resident.check_peer(fd) != 0 { shut(fd); continue }
+        s.clients.push(Client { id: s.next, fd, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), until: Deadline.after_ms(CLIENT_TIME_MS), ended: false, gone: false })
+        s.next += 1
+    }
+}
+
+fn Client.read(mut c: Client, mut out: Vec<Request>) needs { Resident } {
+    while !c.ended && !c.gone {
+        let from = c.rx.len()
+        // Below here: a line that got this long without a newline has ended the client.
+        let to = MAX_COMMAND + 1
+        c.rx.resize(to, 0)
+        let n: u64 = 0
+        let spare: [u8] = c.rx.slice_mut(from, to)
+        let code = Resident.recv(c.fd, mut spare, mut n)
+        c.rx.truncate(from + n)
+        if code == std.os.EAGAIN { return }
+        if code != 0 || n == 0 { c.ended = true; return }
+        c.take_lines(mut out)
+        if c.rx.len() > MAX_COMMAND {
+            c.rx.clear()
+            c.say("err the command is too long")
+            c.ended = true
+        }
+    }
+}
+
+fn Client.take_lines(mut c: Client, mut out: Vec<Request>) {
+    let at: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(c.rx, at, c.rx.len(), '\n')
+        if end == c.rx.len() { break }
+        out.push(Request { client: c.id, line: std.text.from_utf8_lossy(c.rx.view_range(at, end)) })
+        at = end + 1
+        c.until = Deadline.after_ms(CLIENT_TIME_MS)
+    }
+    c.rx.consume(at)
+}
+
+fn Client.say(mut c: Client, text: str) needs { Resident } {
+    if c.tx.len() + text.len() + 1 > MAX_UNSENT { c.gone = true }
+    if c.gone { return }
+    c.tx.push_str(text)
+    c.tx.push_byte('\n')
+    c.until = Deadline.after_ms(CLIENT_TIME_MS)
+    c.send_more()
+}
+
+fn Client.send_more(mut c: Client) needs { Resident } {
+    while !c.gone && !c.tx.is_empty() {
+        let n: u64 = 0
+        let code = Resident.send(c.fd, c.tx, mut n)
+        if code == std.os.EAGAIN { return }
+        if code != 0 || n == 0 { c.gone = true; return }
+        c.tx.consume(n)
+    }
+}
+
+/// Sends a line to a client, or nothing if it has left.
+pub fn Server.reply(mut s: Server, client: u64, line: str) needs { Resident } {
+    for c in mut s.clients { if c.id == client { c.say(line) } }
+}

@@ -19,6 +19,11 @@ pub enum Icon {
     Thread
     Calculator
     Clipboard
+    /// The PNG at `path`, or the clipboard's drawing when it cannot be read.
+    Picture { path: str }
+    Lock
+    Overview
+    Reload
     System
 }
 
@@ -44,6 +49,15 @@ pub fn draw_search_icon(mut c: Canvas, r: Rect, color: Color) {
     let p = plot(r)
     c.stroke_circle(p.at_x(0.42), p.at_y(0.42), 0.29 * p.side, 0.1 * p.side, color)
     p.line(mut c, 0.64, 0.64, 0.87, 0.87, 0.11, color)
+}
+
+/// A pushpin filling `r`.
+pub fn draw_pin_icon(mut c: Canvas, r: Rect, color: Color) {
+    let p = plot(r)
+    p.line(mut c, 0.28, 0.14, 0.72, 0.14, 0.13, color)
+    c.fill_rounded(p.box(0.34, 0.14, 0.32, 0.4, 0.04), color)
+    p.line(mut c, 0.2, 0.57, 0.8, 0.57, 0.13, color)
+    p.line(mut c, 0.5, 0.57, 0.5, 0.92, 0.1, color)
 }
 
 /// The tile behind every drawn icon, so that they sit together with pictures.
@@ -87,11 +101,39 @@ pub fn draw_vector_icon(mut c: Canvas, r: Rect, icon: Icon) {
             p.line(mut c, 0.38, 0.34, 0.62, 0.34, 0.07, blue)
             for y in [0.51f32, 0.67] { for x in [0.38f32, 0.5, 0.62] { c.fill_circle(p.at_x(x), p.at_y(y), 0.037 * p.side, blue) } }
         }
-        .Clipboard => {
+        .Clipboard | .Picture { .. } => {
             let p = draw_tile(mut c, r, blue)
             c.stroke_rounded(p.box(0.25, 0.23, 0.5, 0.59, 0.08), 0.06 * p.side, blue)
             c.fill_rounded(p.box(0.38, 0.16, 0.24, 0.14, 0.05), blue)
             for y in [0.46f32, 0.6] { p.line(mut c, 0.38, y, 0.62, y, 0.055, blue) }
+        }
+        .Lock => {
+            let p = draw_tile(mut c, r, blue)
+            c.stroke_rounded(p.box(0.34, 0.2, 0.32, 0.46, 0.16), 0.07 * p.side, blue)
+            c.fill_rounded(p.box(0.26, 0.45, 0.48, 0.34, 0.07), blue)
+            c.fill_circle(p.at_x(0.5), p.at_y(0.61), 0.05 * p.side, rgb(SURFACE))
+        }
+        .Overview => {
+            let p = draw_tile(mut c, r, blue)
+            c.stroke_rounded(p.box(0.18, 0.36, 0.18, 0.28, 0.05), 0.055 * p.side, blue)
+            c.fill_rounded(p.box(0.41, 0.27, 0.18, 0.46, 0.05), blue)
+            c.stroke_rounded(p.box(0.64, 0.36, 0.18, 0.28, 0.05), 0.055 * p.side, blue)
+        }
+        .Reload => {
+            let p = draw_tile(mut c, r, blue)
+            let old = c.clip
+            // Open at the upper right, where the head of the arrow is.
+            for part in [
+                pixel_box(p.at_x(0.0), p.at_y(0.0), p.at_x(0.5), p.at_y(1.0))
+                Rect { x0: std.f32.ceil(p.at_x(0.5)).to_i32_sat(), x1: r.x1, y0: std.f32.ceil(p.at_y(0.5)).to_i32_sat(), y1: r.y1 }
+            ] {
+                c.clip = old.intersect(part)
+                c.stroke_circle(p.at_x(0.5), p.at_y(0.51), 0.23 * p.side, 0.075 * p.side, blue)
+            }
+            c.clip = old
+            p.line(mut c, 0.5, 0.28, 0.66, 0.28, 0.075, blue)
+            p.line(mut c, 0.57, 0.18, 0.67, 0.28, 0.075, blue)
+            p.line(mut c, 0.57, 0.38, 0.67, 0.28, 0.075, blue)
         }
         .System => {
             let red = rgb(ERROR)
@@ -136,6 +178,9 @@ pub fn IconCache.new(data_dirs: Vec<str>) -> IconCache {
         known: Map.new()
     }
 }
+
+/// Forgets which names lead nowhere, for when more may have been installed.
+pub fn IconCache.forget_missing(mut c: IconCache) { c.known.retain({ _, image => image is .Some(_) }) }
 
 pub fn IconCache.len(c: IconCache) -> u64 { c.known.len() }
 

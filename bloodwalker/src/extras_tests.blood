@@ -1,0 +1,405 @@
+namespace bloodwalker
+
+bundle Clips = { blood_ipc_sys.Ipc, std.sys.SystemFs, std.sys.SystemEnv }
+
+priv fn sum_of(text: str) -> str {
+    try { show_number(evaluate(text)?.value) } catch { e => e.message() }
+}
+
+test "sums: order, signs, powers and names" {
+    let cases = [
+        ("1+2*3", "7"), ("(1+2)*3", "9"), ("10-4-3", "3"), ("100/10/2", "5"), ("2^3^2", "512"), ("-2^2", "-4"), ("(-2)^2", "4"), ("2^-1", "0.5")
+        ("--3", "3"), ("5 - -3", "8"), ("+4", "4"), ("2*-3", "-6"), (" 1 +\t2 ", "3"), ("sqrt(16)", "4"), ("SQRT(2)", "1.41421356237")
+        ("abs(-3.5)", "3.5"), ("floor(-1.5)", "-2"), ("ceil(1.2)", "2"), ("round(2.5)", "3"), ("ln(e)", "1"), ("log(1000)", "3"), ("exp(0)", "1")
+        ("sin(pi)", "0"), ("cos(pi/2)", "0"), ("cos(pi)", "-1"), ("tan(pi/4)", "1"), ("2pi", "6.28318530718"), ("2(3+4)", "14"), ("(1+1)(2+2)", "8")
+        ("π", "3.14159265359"), ("3 × 4 ÷ 2 − 1", "5"), ("sqrt(sqrt(81))", "3"), ("e", "2.71828182846")
+    ]
+    for c in cases { assert sum_of(c.0) == c.1 }
+}
+
+test "sums: percentages and remainders" {
+    let cases = [
+        ("50%", "0.5"), ("100+10%", "110"), ("100-10%", "90"), ("200*10%", "20"), ("10% + 5%", "0.15"), ("(50+50)+10%", "110"), ("100+(10%)", "100.1")
+        ("10%3", "1"), ("-7 % 3", "2"), ("7.5 % 2", "1.5"), ("10 % (3)", "1"), ("50%*2", "1"), ("50%%", "0.005"), ("20% * 50 + 1", "11")
+    ]
+    for c in cases { assert sum_of(c.0) == c.1 }
+}
+
+test "sums: what is not one, and what has no answer" {
+    for bad in ["", " ", "1+", "*2", "(1", "1)", "1 2", "1..2", "1,5", "sqrt", "sqrt 4", "()", "2^", "1+*2", ".", "$$5", "1=1"] { assert sum_of(bad) == "not a whole expression" }
+    for name in ["foo", "2x", "x+1", "7zip", "pie", "sin2(1)"] { assert sum_of(name) != "" && (try evaluate(name)).is_err() }
+    for none in ["1/0", "0/0", "sqrt(-1)", "ln(0)", "log(-1)", "5%0", "tan(pi/2)", "9^999", "(-8)^0.5"] { assert sum_of(none) == "undefined" }
+    assert sum_of("1+".repeat(200)) == "too long"
+    for deep in ["(".repeat(120), "sin(".repeat(60), "2^".repeat(120)] { assert (try evaluate(deep)).is_err() }
+    assert sum_of("${"-".repeat(200)}1") == "1"
+    assert sum_of("${"(".repeat(60)}1${")".repeat(60)}") == "1"
+}
+
+test "numbers are shown short, and read back the same" {
+    let cases = [
+        ("0.1+0.2", "0.3"), ("1/3", "0.333333333333"), ("2/3", "0.666666666667"), ("1/8", "0.125"), ("1e3", "1000"), ("2.50", "2.5"), ("5.", "5"), (".5", "0.5")
+        ("999999999999999", "999999999999999"), ("2^60", "1.15292150461e18"), ("10^20", "1e20"), ("1/10^9", "1e-9"), ("-1/4", "-0.25"), ("0*-1", "0")
+        ("1234567.891", "1234567.891"), ("9.9999999999999999", "10"), ("1e300*1e5", "1e305"), ("2e", "5.43656365692")
+    ]
+    for c in cases { assert sum_of(c.0) == c.1 }
+    for x in [1.0f64, -0.001, 123456.789, 1e-300, 1.7e308, 5e-324, 0.1, 1e15, 1e-6, 999999.9999999] {
+        let back = evaluate(show_number(x))?.value
+        assert std.f64.abs(back - x) <= std.f64.abs(x) * 1e-10
+    }
+}
+
+test "an answer comes up by itself only where there is something to work out" {
+    for plain in ["2024", "e", "pi", "-5", "firefox", "3.14", "(7)"] { assert calc_entry(plain, false) is .None }
+    for sum in ["2+2", "sqrt(9)", "50%", "2pi"] { assert calc_entry(sum, false) is .Some(_) }
+    let .Some(asked) = calc_entry("2024", true) else { assert false; return }
+    assert asked.title == "2024" && asked.kind == .Calc && asked.action is .CopyText { text } && text == "2024"
+    assert calc_entry("1/0", true) is .None && calc_entry("", true) is .None
+}
+
+test "the answer stands first, and gives way when the query is no sum" {
+    let l = Launcher.new(Snapshot.build(all_samples(), blood_fff.FrecencyStore.new(), 0), "", .All, SAMPLE_NOW)
+    l.set_visible(7)
+    // Clips are not among what is found unasked.
+    assert l.total() == 22 && !l.view().rows.any({ r => r.tag == "Clip" })
+    write(mut l, "12*(3+4)")
+    let shown = l.view()
+    assert l.total() == 1 && shown.rows.len() == 1 && shown.rows[0].title == "84" && shown.rows[0].tag == "Calc" && shown.hints == .Answer
+    assert l.on_key(KEY_RETURN, PLAIN, "") == .OpenAnswer && l.on_key(KEY_F1, PLAIN, "") == .OpenAnswer && l.on_key(KEY_F1 + 1, PLAIN, "") == .Idle
+    assert l.chosen(.OpenAnswer) is .Some(e) && e.action is .CopyText { text } && text == "84"
+    write(mut l, "+")
+    assert l.total() == 0 && l.on_key(KEY_RETURN, PLAIN, "") == .Idle
+    // Beside other results, they keep their places after it.
+    let both = Launcher.new(Snapshot.build([sample_app("Add 2+2 fast", "", ""), sample_app("Other 2+2", "", "")], blood_fff.FrecencyStore.new(), 0), "2+2", .All, 0)
+    both.set_visible(2)
+    assert both.total() == 3 && both.view().rows.len() == 2 && both.entry_at(0) is .None && both.entry_at(1) is .Some(_)
+    assert both.on_key(KEY_RETURN, PLAIN, "") == .OpenAnswer
+    both.step(2)
+    assert both.selected == 2 && both.first == 1 && both.view().rows.len() == 2
+    assert both.on_key(KEY_RETURN, PLAIN, "") == Outcome.Open { entry: both.entry_at(2) ?? 99 }
+    let calc = Launcher.new(Snapshot.build(all_samples(), blood_fff.FrecencyStore.new(), 0), "7", .Calc, 0)
+    assert calc.total() == 1 && calc.view().chip == "Calculator"
+}
+
+priv fn system_launcher(query: str) -> Launcher {
+    let l = Launcher.new(Snapshot.build(all_samples(), blood_fff.FrecencyStore.new(), 0), query, .All, 0)
+    l.set_visible(7)
+    l
+}
+
+test "what cannot be undone takes Enter twice" {
+    for name in ["Suspend", "Reboot", "Shutdown"] {
+        let l = system_launcher("> $name")
+        assert title_at(l, 0) == name && l.view().confirm == ""
+        assert l.on_key(KEY_RETURN, PLAIN, "") == .Redraw
+        assert l.view().confirm == name
+        assert l.on_key(KEY_RETURN, PLAIN, "") == Outcome.Open { entry: l.entry_at(0) ?? 99 }
+        // Asked once, answered once.
+        assert l.view().confirm == ""
+    }
+    for name in ["Lock Screen", "Toggle Overview", "Reload Bloodwalker"] {
+        let l = system_launcher("> $name")
+        assert title_at(l, 0) == name && l.on_key(KEY_RETURN, PLAIN, "") == Outcome.Open { entry: l.entry_at(0) ?? 99 }
+    }
+}
+
+test "any other key takes the question back" {
+    let l = system_launcher("> Reboot")
+    // Esc cancels the question and leaves the window up; the next one closes it.
+    l.on_key(KEY_RETURN, PLAIN, "")
+    assert l.on_key(KEY_ESCAPE, PLAIN, "") == .Redraw && l.view().confirm == "" && l.query == "> Reboot"
+    assert l.on_key(KEY_ESCAPE, PLAIN, "") == .Close
+    // Typing cancels, and types.
+    l.on_key(KEY_RETURN, PLAIN, "")
+    assert write(mut l, " ") == .Redraw && l.view().confirm == "" && l.query == "> Reboot "
+    // A key that does nothing else still cancels.
+    l.on_key(KEY_RETURN, PLAIN, "")
+    assert l.on_key('k', CTRL, "") == .Redraw && l.view().confirm == ""
+    assert l.on_key(KEY_RETURN, PLAIN, "") == .Redraw && l.view().confirm == "Reboot"
+    // Pressing Shift alone is not yet a key.
+    assert l.on_key(KEY_SHIFT_L, PLAIN, "") == .Idle && l.view().confirm == "Reboot"
+    l.on_key(KEY_BACKSPACE, PLAIN, "")
+    assert l.view().confirm == ""
+}
+
+test "clicks and function keys ask, and never answer" {
+    let l = system_launcher(">")
+    let .Some(place) = [0u64, 1, 2, 3, 4, 5].find_index({ i => title_at(l, i) == "Shutdown" }) else { assert false; return }
+    assert l.open_row(place) == .Redraw && l.selected == place && l.view().confirm == "Shutdown"
+    assert l.open_row(place) == .Redraw && l.view().confirm == "Shutdown"
+    // Another row that asks takes over the question.
+    let .Some(other) = [0u64, 1, 2, 3, 4, 5].find_index({ i => title_at(l, i) == "Suspend" }) else { assert false; return }
+    assert l.open_row(other) == .Redraw && l.view().confirm == "Suspend"
+    assert l.on_key(KEY_RETURN, PLAIN, "") == Outcome.Open { entry: l.entry_at(other) ?? 99 }
+    // Moving away from the row is taking it back.
+    l.open_row(place)
+    l.step(if place == 0 { 1 } else { -1 })
+    assert l.view().confirm == ""
+    // The entry going away takes the question with it.
+    l.open_row(place)
+    l.replace(Snapshot.build(sample_entries(), blood_fff.FrecencyStore.new(), 0), 0)
+    assert l.view().confirm == "" && l.on_key(KEY_RETURN, PLAIN, "") == .Idle
+}
+
+test "a newer snapshot keeps the row the user chose, and only that" {
+    let l = Launcher.new(Snapshot.build([sample_app("App $i", "", "") for i in 0..200], blood_fff.FrecencyStore.new(), 0), "", .All, 0)
+    l.set_visible(7)
+    // Nothing chosen yet: the best stays on top, whichever it is now.
+    l.replace(Snapshot.build([sample_app("New", "", ""), sample_app("App 1", "", "")], blood_fff.FrecencyStore.new(), 0), 0)
+    assert l.selected == 0
+    l.replace(Snapshot.build([sample_app("App $i", "", "") for i in 0..200], blood_fff.FrecencyStore.new(), 0), 0)
+    l.step(150)
+    let title = title_at(l, 150)
+    // With as many again before it.
+    let more = [sample_app("App $i", "", "") for i in 0..200]
+    for i in 0..200 { more.push(sample_thread(i, "Thread $i", "p", 6)) }
+    l.replace(Snapshot.build(move more, blood_fff.FrecencyStore.new(), 0), 0)
+    assert title_at(l, l.selected) == title && l.selected == 350
+    assert l.first <= 350 && l.first + 7 > 350
+    // Gone, with everything after it: the last one there is.
+    l.replace(Snapshot.build([sample_app("Only", "", "")], blood_fff.FrecencyStore.new(), 0), 0)
+    assert l.selected == 0 && l.first == 0
+    l.replace(Snapshot.build([], blood_fff.FrecencyStore.new(), 0), 0)
+    assert l.selected == 0 && l.view().rows.len() == 0
+}
+
+test "the clipboard: newest first after the pinned, with ages, keys of its own and a chip" {
+    let l = Launcher.new(Snapshot.build(all_samples(), blood_fff.FrecencyStore.new(), 0), "", .Clipboard, SAMPLE_NOW)
+    l.set_visible(7)
+    let shown = l.view()
+    assert l.total() == 7 && shown.chip == "Clipboard" && shown.placeholder == "Search clipboard history..." && shown.hints == .Clipboard
+    assert [r.is_pinned for r in shown.rows] == [true, true, false, false, false, false, false]
+    assert shown.rows[0].title == "fn main() -> u8 { 0 }" && shown.rows[0].subtitle == "1d ago · 3 lines"
+    assert [r.subtitle.clone() for r in shown.rows][2..] == ["just now", "4m ago · 3 lines", "2h ago · PNG, 412 KB", "2h ago", "3d ago"]
+    assert shown.rows.all({ r => r.tag == "Clip" })
+    // Here Ctrl+P pins, and elsewhere it goes up.
+    l.step(2)
+    let entry = l.entry_at(2) ?? 99
+    assert l.on_key('p', CTRL, "") == Outcome.Pin { entry } && l.on_key('d', CTRL, "") == Outcome.Delete { entry }
+    let prefixed = Launcher.new(Snapshot.build(all_samples(), blood_fff.FrecencyStore.new(), 0), ":", .All, SAMPLE_NOW)
+    prefixed.set_visible(7)
+    assert prefixed.total() == 7 && prefixed.view().hints == .Clipboard && prefixed.on_key('p', CTRL, "") is .Pin { .. }
+    let elsewhere = sample_launcher("")
+    elsewhere.step(1)
+    assert elsewhere.on_key('d', CTRL, "") == .Idle && elsewhere.on_key('p', CTRL, "") == .Redraw && elsewhere.selected == 0
+    // Beyond the first line there is more to find, but not in what a clip says of itself.
+    write(mut l, "nandu")
+    assert l.total() == 1
+    l.on_key('u', CTRL, "")
+    write(mut l, "'3 lines")
+    assert l.total() == 0 && l.view().empty == "No results"
+    let none = Launcher.new(Snapshot.build([], blood_fff.FrecencyStore.new(), 0), "", .Clipboard, 0)
+    assert none.view().empty == "The clipboard history is empty" && none.on_key('p', CTRL, "") == .Idle && none.on_key('d', CTRL, "") == .Idle
+}
+
+test "ages" {
+    for c in [(0i64, "just now"), (59, "just now"), (60, "1m ago"), (3599, "59m ago"), (7200, "2h ago"), (86399, "23h ago"), (259200, "3d ago"), (-50, "just now")] {
+        assert show_age(1000000, 1000000 + c.0) == c.1
+    }
+    assert show_age(std.i64.MIN, std.i64.MAX).ends_with("d ago")
+}
+
+priv fn kept_text(s: ClipStore) -> str { std.text.join([c.payload.clone() for c in s.clips], "|") }
+
+test "the history on disk: escapes, damage and limits" {
+    let odd = "a\tb\nc\r\n\\t \\ añejo"
+    let s = ClipStore { clips: [
+        Clip { id: "one", is_image: false, at: 5, is_pinned: true, mime: "text/plain;charset=utf-8", payload: odd.clone() }
+        Clip { id: "two", is_image: true, at: -1, is_pinned: false, mime: "image/png", payload: "images/two.png" }
+    ] }
+    let text = s.format()
+    assert text.split("\n").len() == 4
+    assert text.contains("one\ttext\t5\t1\ttext/plain;charset=utf-8\ta\\tb\\nc\\r\\n\\\\t \\\\ añejo\n")
+    let back = ClipStore.parse(text)
+    assert back.format() == text && back.clips[0].payload == odd && back.clips[0].is_pinned && back.clips[1].is_image
+    // One good line among bad ones.
+    let bad: Vec<str> = [
+        "x\ttext\t5\t1\ttext/plain", "x\ttext\tsoon\t1\ttext/plain\ta", "x\ttext\t5\t2\ttext/plain\ta", "x\tfile\t5\t0\ttext/plain\ta", "x\ttext\t5\t0\t-t\ta"
+        "x\ttext\t5\t0\ttext plain\ta", "../x\ttext\t5\t0\ttext/plain\ta", "x\ttext\t5\t0\ttext/plain\t", "x\timage\t5\t0\timage/png\t/etc/passwd"
+        "x\timage\t5\t0\timage/png\timages/../../secret.png", "x\timage\t5\t0\timage/png\timages/.hidden", "good\ttext\t5\t0\ttext/plain\tkept"
+        "good\ttext\t6\t0\ttext/plain\tagain", "x\ttext\t5\t0\ttext/plain\ta\tb", ""
+    ]
+    assert kept_text(ClipStore.parse(std.text.join(bad, "\n"))) == "kept"
+}
+
+priv fn numbered(i: u64, is_pinned: bool) -> Clip {
+    Clip { id: "c$i", is_image: false, at: i.to_i64(), is_pinned, mime: "text/plain", payload: "$i" }
+}
+
+test "copying again moves to the top, and the oldest not pinned goes" {
+    let s = ClipStore.new()
+    let gone: Vec<Clip> = []
+    for i in 0..MAX_CLIPS { assert s.put(numbered(i, i < 2), mut gone) == .Added }
+    assert s.clips.len() == MAX_CLIPS && gone.len() == 0
+    assert s.put(numbered(0, false), mut gone) == .Moved
+    // It keeps its pin.
+    assert s.clips[0].id == "c0" && s.clips[0].is_pinned && s.clips.len() == MAX_CLIPS
+    assert s.put(numbered(1000, false), mut gone) == .Added
+    assert gone.len() == 1 && gone[0].id == "c2" && s.clips.len() == MAX_CLIPS && s.find("c1") is .Some(_)
+    for c in mut s.clips { c.is_pinned = true }
+    assert s.put(numbered(2000, false), mut gone) == .Full && s.clips.len() == MAX_CLIPS && gone.len() == 1
+}
+
+/// A PNG of `w * h`.
+priv fn picture(w: u32, h: u32) -> std.bytes.Bytes {
+    let c = blood_ui.Canvas.new(w, h)
+    c.fill_rect(c.bounds(), blood_ui.rgb(0x336699))
+    blood_ui.encode_png(c)
+}
+
+test "keeping, pinning and deleting clips on disk" {
+    provide { Clips } {
+        let t = std.r#test.TempDir.with_prefix("bw-clips")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.join("data/bloodwalker/clipboard")?
+        assert ClipStore.load(dir)?.clips.len() == 0
+        assert ingest_clip(dir, "", "one\n", 10)? == .Added && ingest_clip(dir, "text/plain", "two", 20)? == .Added
+        assert ingest_clip(dir, "UTF8_STRING", "one\n", 30)? == .Moved
+        let s = ClipStore.load(dir)?
+        assert kept_text(s) == "one\n|two" && s.clips[0].at == 30 && s.clips[0].id.len() == 32
+        assert std.sys.Fs.stat(history_path(dir))?.mode & 0o777 == 0o600 && std.sys.Fs.stat(dir)?.mode & 0o777 == 0o700
+        // What is not kept leaves everything as it was.
+        for c in [("", " \n\t", Kept.Blank), ("", "", .Blank), ("text/plain", "a\x00b", .Unsupported), ("image/jpeg", "x", .Unsupported), ("image/png", "x", .Unsupported), ("application/x-secret", "x", .Unsupported)] {
+            assert ingest_clip(dir, c.0, c.1, 40)? == c.2
+        }
+        assert ingest_clip(dir, "", [0xFFu8, 0xFE, 65], 40)? == .Unsupported
+        assert ingest_clip(dir, "", "x".repeat(MAX_CLIP_TEXT + 1), 40)? == .TooLong
+        assert ingest_clip(dir, "", "x".repeat(MAX_CLIP_TEXT), 40)? == .Added && ClipStore.load(dir)?.clips[0].payload.len() == MAX_CLIP_TEXT
+        assert delete_clip(dir, ClipStore.load(dir)?.clips[0].id)?
+        // Pinned until it is let go, through being copied again.
+        let two = s.clips[1].id.clone()
+        assert toggle_pin(dir, two)? && ClipStore.load(dir)?.clips[1].is_pinned
+        ingest_clip(dir, "", "two", 50)?
+        assert ClipStore.load(dir)?.clips[0].is_pinned
+        assert toggle_pin(dir, two)? && !ClipStore.load(dir)?.clips[0].is_pinned
+        assert !toggle_pin(dir, "nothing")? && !delete_clip(dir, "nothing")?
+        assert delete_clip(dir, two)? && kept_text(ClipStore.load(dir)?) == "one\n"
+        // No temporaries are left.
+        assert [e.name.clone() for e in std.sys.Fs.list(dir)?].all({ n => n == "history.tsv" || n == ".lock" })
+        // A history that cannot be read is not replaced by an empty one.
+        std.sys.Fs.remove(history_path(dir))?
+        std.sys.Fs.create_dir(history_path(dir))?
+        assert (try ingest_clip(dir, "", "three", 60)).is_err() && std.sys.Fs.stat(history_path(dir))?.kind == .Dir
+    }
+}
+
+test "images are kept as files, with a small one beside, and go with their clip" {
+    provide { Clips } {
+        let t = std.r#test.TempDir.with_prefix("bw-clips")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.join("bloodwalker/clipboard")?
+        // Larger than any icon may be.
+        let png = picture(1000, 500)
+        assert ingest_clip(dir, "image/png", png, 10)? == .Added && ingest_clip(dir, "", png, 20)? == .Moved
+        let c = ClipStore.load(dir)?.clips[0].clone()
+        let .Some(path) = c.image_path(dir) else { assert false; return }
+        assert c.is_image && c.mime == "image/png" && c.payload == "images/${c.id}.png"
+        assert std.bytes.cmp(std.sys.Fs.read(path)?, png) == .Equal && std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+        let small = blood_ui.decode_png(std.sys.Fs.read(c.thumb_path(dir))?)?
+        assert small.w == 128 && small.h == 64 && small.px[0] == 0xFF33_6699
+        let shown = ClipStore.load(dir)?.entries(dir)
+        assert shown.len() == 1 && shown[0].title == "Image" && shown[0].icon == c.thumb_path(dir) && shown[0].subtitle.starts_with("PNG, ")
+        // Its row shows the small picture.
+        assert delete_clip(dir, c.id)?
+        assert !std.sys.Fs.exists(path)? && !std.sys.Fs.exists(c.thumb_path(dir))?
+        // One whose file somebody else removed is not offered.
+        ingest_clip(dir, "", png, 30)?
+        std.sys.Fs.remove(path)?
+        assert ClipStore.load(dir)?.entries(dir).len() == 0
+        // Cut short, it is no picture.
+        assert ingest_clip(dir, "image/png", png.view_range(0, 60), 40)? == .Unsupported
+    }
+}
+
+/// A `wl-copy` that writes down what it was given.
+priv fn fake_copy(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/wl-copy"), .CreateNew, 0o700)?
+    let wrote = try std.sys.Fs.write_all(fd, "#!/bin/sh\nprintf '%s\\n' \"$$*\" > '$dir/args'\ncat > '$dir/part'\nmv '$dir/part' '$dir/copied'\n")
+    std.sys.Fs.close(move fd)?
+    wrote?
+}
+
+priv fn bytes_of(b: [u8]) -> Vec<u8> { b.to_vec() }
+
+test "copying hands over the whole of it, and nothing is ever run" {
+    provide { Clips, std.sys.Clock.Live } {
+        let t = std.r#test.TempDir.with_prefix("bw-copy")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        fake_copy(t.path())?
+        let session = Session { data_home: t.path().clone(), path: "${t.path()}:/bin:/usr/bin" }
+        let .Some(dir) = clip_dir(session) else { assert false; return }
+        let long = "$$(touch ${t.path()}/ran); `touch ${t.path()}/ran`\n${"línea\n".repeat(9000)}"
+        ingest_clip(dir, "text/plain;charset=utf-8", long, 1)?
+        let png = picture(300, 20)
+        ingest_clip(dir, "image/png", png, 2)?
+        let entries = ClipStore.load(dir)?.entries(dir)
+        let sum = calc_entry("0.1+0.2", false) ?? sample_app("none", "", "")
+        let cases = [(entries[1].clone(), "--type text/plain;charset=utf-8\n", bytes_of(long)), (entries[0].clone(), "--type image/png\n", bytes_of(png)), (sum.clone(), "-n\n", bytes_of("0.3"))]
+        for c in cases {
+            let p = prepare(c.0, "", session)?
+            p.carry_out("x", session, { => false })?
+            let limit = blood_ipc_sys.Deadline.after_ms(5000)
+            while !std.sys.Fs.exists(t.join("copied")?)? && limit.left_ms() > 0 { std.sys.Clock.sleep(std.time.millis(2)) }
+            assert std.bytes.cmp(std.sys.Fs.read(t.join("copied")?)?, c.2) == .Equal && std.sys.Fs.read_text(t.join("args")?)? == c.1
+            std.sys.Fs.remove(t.join("copied")?)?
+        }
+        assert !std.sys.Fs.exists(t.join("ran")?)?
+        // Neither clips nor sums are counted, nor what ends the session.
+        for e in [entries[0].clone(), sum] { assert record_use(e, session) is .None }
+        for e in system_entries() { assert record_use(e, session) is .None }
+        let used = blood_fff.FrecencyStore.load(t.join("bloodwalker/frecency.tsv")?)?
+        assert used.len() == 3 && used.score_at("sys:lock", unix_now()) > 0.5 && used.score_at("sys:reboot", unix_now()) == 0.0
+        // Deleted since it was shown.
+        delete_clip(dir, ClipStore.load(dir)?.clips[1].id)?
+        assert (try prepare(entries[1], "", session)) is .Err(.NoClip)
+    }
+}
+
+test "what each system entry starts" {
+    provide { Clips } {
+        let t = std.r#test.TempDir.with_prefix("bw-sys")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for name in ["noctalia", "systemctl"] { std.sys.Fs.symlink("/bin/true", t.join(name)?)? }
+        let session = Session { path: t.path().clone() }
+        let told: Vec<str> = []
+        for e in system_entries() {
+            told.push(match prepare(e, "", session)? {
+                .Start(plan) => std.text.join(plan.argv, " ")
+                .Overview => "overview"
+                .Reload => "reload"
+                _ => "other"
+            })
+        }
+        assert told == ["noctalia msg session lock", "overview", "reload", "systemctl suspend", "systemctl reboot", "systemctl poweroff"]
+        assert [e.confirm.clone() for e in system_entries()] == ["", "", "", "Suspend", "Reboot", "Shutdown"]
+    }
+}
+
+test "stills no size can break, and both sides agree on how large is too large" {
+    assert blood_ui.MAX_SIDE == blood_wayland.MAX_DIM
+    provide { Screen } {
+        for o in [StillOptions { w: 1, h: 1, scale_120: 30 }, StillOptions { w: 8192, h: 1, scale_120: 360 }, StillOptions { w: 1, h: 8192, scale_120: 480 }] {
+            let s = still_of("", o)?
+            assert s.w >= 1 && s.h >= 1 && s.w <= 16384 && s.h <= 16384
+            let l = blood_ui.Layout.compute(o.w, o.h, o.scale_120)
+            assert l.card.w() == s.w.to_i32() && l.card.h() == s.h.to_i32()
+        }
+        assert still_of("", StillOptions { w: 1, h: 1, scale_120: 30 })?.w == 1 && still_of("", StillOptions { w: 8192, h: 1, scale_120: 360 })?.w == 16384
+        assert (try still_of("", StillOptions { w: 8192, h: 8192 })).is_err()
+        // The question is drawn even where there is no footer.
+        for h in [150u32, 480] {
+            let o = StillOptions { h, now: SAMPLE_NOW }
+            let plain = render_still(Snapshot.build(all_samples(), blood_fff.FrecencyStore.new(), 0), "> reboot", o, Session {})?
+            let asked = render_still(Snapshot.build(all_samples(), blood_fff.FrecencyStore.new(), 0), "> reboot", StillOptions { is_entered: true, ..o }, Session {})?
+            assert plain.hash != asked.hash
+        }
+    }
+}
+
+priv fn empty_text_for(typed: str, mode: Mode) -> str { Launcher.new(Snapshot.build([], blood_fff.FrecencyStore.new(), 0), typed, mode, 0).view().empty }
+
+test "a sum without an answer says why" {
+    assert empty_text_for("=1/0", .All) == "No answer: undefined"
+    assert empty_text_for("2 +", .Calc) == "No answer: not a whole expression"
+    assert empty_text_for("", .Calc) == "Type a sum"
+    assert empty_text_for("2 +", .All) == blood_ui.NO_RESULTS
+}

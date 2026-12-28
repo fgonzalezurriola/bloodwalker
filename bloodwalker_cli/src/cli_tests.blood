@@ -1,0 +1,39 @@
+namespace bloodwalker_cli
+
+priv fn said(words: str) -> str {
+    let argv = [w.clone() for w in words.split(" ") if w.len() > 0]
+    try { parse_command(argv)?.line() } catch { BadUsage { why } => "! $why" }
+}
+
+test "arguments become one line for the daemon" {
+    let cases: [(str, str)] = [
+        ("", "toggle all")
+        ("toggle", "toggle all")
+        ("--mode clipboard", "toggle clipboard")
+        ("-m clipboard", "toggle clipboard")
+        ("--mode=t3", "toggle t3")
+        ("toggle -m calc", "toggle calc")
+        ("-m windows open", "open windows")
+        ("open apps", "open apps")
+        ("close", "close")
+        ("reload-clip", "reload-clip")
+        ("stats", "stats")
+        ("--help", "")
+        ("-m", "! -m needs a mode")
+        ("-m nope", "! unknown mode nope")
+        ("-m calc -m t3", "! more than one mode")
+        ("close -m calc", "! close takes no mode")
+        ("dance", "! unknown command dance")
+        ("--loud", "! unknown option --loud")
+    ]
+    for c in cases { assert said(c.0) == c.1 }
+}
+
+test "only opening starts the daemon" {
+    provide { std.sys.Clock.Live, blood_ipc_sys.Ipc } {
+        for name in PLAIN {
+            let why = try { tell(Command { name: name.clone() }, "/nonexistent/bloodwalker.sock")? } catch { BadUsage { why } => why }
+            assert why == "bloodwalkerd is not running"
+        }
+    }
+}

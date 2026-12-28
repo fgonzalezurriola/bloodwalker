@@ -5,7 +5,7 @@ namespace blood_wayland
 pub enum Iface {
     Display, Registry, Callback, Compositor, Shm, ShmPool, Buffer, Surface, LayerShell, LayerSurface
     Seat, Keyboard, Pointer, Output, FractionalManager, FractionalScale, Viewporter, Viewport
-    Presentation, PresentationFeedback
+    Presentation, PresentationFeedback, CursorShapeManager, CursorShapeDevice
 }
 
 /// Why a connection is over. Every one of them ends it: the stream cannot be trusted afterwards.
@@ -100,7 +100,7 @@ priv fn event_shape(iface: Iface, op: u32) -> Option<(u32, str)> {
         .FractionalScale => match op { 0 => .Some((1, "u")), _ => .None }
         .Presentation => match op { 0 => .Some((1, "u")), _ => .None }
         .PresentationFeedback => match op { 0 => .Some((1, "o")), 1 => .Some((1, "uuuuuuu")), 2 => .Some((1, "")), _ => .None }
-        .Compositor | .ShmPool | .LayerShell | .FractionalManager | .Viewporter | .Viewport => .None
+        .Compositor | .ShmPool | .LayerShell | .FractionalManager | .Viewporter | .Viewport | .CursorShapeManager | .CursorShapeDevice => .None
     }
 }
 
@@ -358,6 +358,12 @@ fn Conn.parse_frame(mut c: Conn) -> Option<Frame> needs { blood_sys.WlOs } fails
     let to = c.rx_at + size
     if !fits_signature(signature, c.rx.view_range(from, to)) { fail .BadFrame { object, opcode } }
     let fd: Option<i32> = .None
+    // The bytes may come ahead of the descriptor. The event waits for it, and what follows waits
+    // behind the event, for as long as one can still come.
+    if c.rx_fds.len() < fd_count(signature) {
+        if c.ended || have >= MAX_RX { fail .MissingFd { iface: o.iface } }
+        return .None
+    }
     // No event here brings more than one.
     for _ in 0..fd_count(signature) {
         let .Some(next) = c.rx_fds.pop_front() else { fail .MissingFd { iface: o.iface } }
@@ -418,9 +424,7 @@ pub fn Conn.flush(mut c: Conn) needs { blood_sys.WlOs } fails { WireError } {
                 if code == std.os.EINTR { continue }
                 if code == std.os.EAGAIN { c.drop_sent(); return }
                 if code == std.os.EPIPE || code == std.os.ECONNRESET {
-                    // Often there is an error event to read, which says more than this does.
-                    c.drop_output()
-                    return
+                    fail c.last_words()
                 }
                 c.shut_down()
                 fail .Os { code }
@@ -442,8 +446,18 @@ fn Conn.drop_sent(mut c: Conn) {
     c.tx_at = 0
 }
 
-fn Conn.drop_output(mut c: Conn) needs { blood_sys.WlOs } {
-    while c.tx_fds.pop_front() is .Some(p) { blood_sys.close_fd(p.fd) }
-    c.tx_at = c.tx.len()
-    c.drop_sent()
+/// How often to read what a compositor that has gone left behind. Each time takes in `MAX_RX`.
+const LAST_READS: u64 = 8
+
+/// Ends a connection nobody reads any more, and says why. Often there is an error event left to
+/// read, which tells more than the failed write.
+fn Conn.last_words(mut c: Conn) -> WireError needs { blood_sys.WlOs } {
+    try {
+        for _ in 0..LAST_READS {
+            c.receive()?
+            while c.next_event()? is .Some(e) { if e is .Keymap { fd, .. } { blood_sys.close_fd(fd) } }
+        }
+    } catch { e => { c.shut_down(); return e } }
+    c.shut_down()
+    .Closed
 }

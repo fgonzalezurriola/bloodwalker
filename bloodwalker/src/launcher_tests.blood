@@ -6,14 +6,14 @@ const PLAIN: blood_sys.Modifiers = blood_sys.Modifiers.from_bits(0)
 const CTRL: blood_sys.Modifiers = blood_sys.Modifiers.from_bits(blood_sys.MOD_CTRL)
 
 priv fn sample_launcher(query: str) -> Launcher {
-    let l = Launcher.new(Snapshot.build(sample_entries(), blood_fff.FrecencyStore.new(), 0), query)
+    let l = Launcher.new(Snapshot.build(sample_entries(), blood_fff.FrecencyStore.new(), 0), query, .All, 0)
     l.set_visible(7)
     l
 }
 
 /// `n` applications called "App 0", "App 1" and so on.
 priv fn many(n: u64) -> Launcher {
-    let l = Launcher.new(Snapshot.build([sample_app("App $i", "", "") for i in 0..n], blood_fff.FrecencyStore.new(), 0), "")
+    let l = Launcher.new(Snapshot.build([sample_app("App $i", "", "") for i in 0..n], blood_fff.FrecencyStore.new(), 0), "", .All, 0)
     l.set_visible(7)
     l
 }
@@ -163,9 +163,9 @@ test "windows borrow the icon of their application" {
     let app = sample_app("Firefox", "", "")
     app.id = "desktop:org.mozilla.firefox.desktop"
     app.icon = "firefox-logo"
-    let entries: Vec<Entry> = [app, sample_window(1, "Praga", "org.mozilla.Firefox"), sample_window(2, "Other", "unknown-app"), sample_thread(3, "T", "p", 0)]
-    link_window_icons(mut entries)
-    assert entries[1].icon == "firefox-logo" && entries[2].icon == "unknown-app" && entries[3].icon == ""
+    let windows: Vec<Entry> = [sample_window(1, "Praga", "org.mozilla.Firefox"), sample_window(2, "Other", "unknown-app")]
+    link_window_icons([app], mut windows)
+    assert windows[0].icon == "firefox-logo" && windows[1].icon == "unknown-app"
 }
 
 priv fn still_of(query: str, o: StillOptions) -> Still needs { blood_sys.Font, std.sys.Fs } fails { DisplayError } {
@@ -191,6 +191,6 @@ test "options of a still: sizes, scales and mistakes" {
     assert a.words == ["out.png"] && a.query == "a b" && a.fixture
     assert a.still.w == 300 && a.still.h == 200 && a.still.scale_120 == 180 && a.still.select == 2
     for bad in ["0", "0.1", "5", "nan", "inf", "-1", "x", ""] { assert (try parse_scale(bad)).is_err() }
-    for bad in ["0", "4097", "x", "1.5"] { assert (try parse_side("--width", bad)).is_err() }
+    for bad in ["0", "8193", "x", "1.5"] { assert (try parse_side("--width", bad)).is_err() }
     assert parse_scale("0.25")? == 30 && parse_scale("4")? == 480
 }

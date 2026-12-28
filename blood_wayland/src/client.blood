@@ -6,11 +6,16 @@ pub const DEFAULT_H: u32 = 480
 const MAX_LOGICAL: u32 = 8192
 const ONE_SCALE: u32 = 120
 const MAX_SCALE: u32 = 960
+/// The longest side of a buffer, in pixels. `blood_ui` draws no further either.
+pub const MAX_DIM: u32 = 16384
 
 const KEY_RETURN: u32 = 0xFF0D
 const KEY_KP_ENTER: u32 = 0xFF8D
 const KEY_ISO_ENTER: u32 = 0xFE34
 const KEY_ESCAPE: u32 = 0xFF1B
+const KEY_BACKSPACE: u32 = 0xFF08
+const KEY_UP: u32 = 0xFF52
+const KEY_DOWN: u32 = 0xFF54
 const KEY_F1: u32 = 0xFFBE
 const KEY_F4: u32 = 0xFFC1
 const BUTTON_LEFT: u32 = 0x110
@@ -18,6 +23,18 @@ const BUTTON_LEFT: u32 = 0x110
 /// Keys that act on an entry or close the window. Holding one must not do it twice.
 priv fn never_repeats(sym: u32) -> bool {
     sym == KEY_RETURN || sym == KEY_KP_ENTER || sym == KEY_ISO_ENTER || sym == KEY_ESCAPE || (sym >= KEY_F1 && sym <= KEY_F4)
+}
+
+/// The keysym of the few keys that must work without any layout, by where they are.
+priv fn bare_key(code: u32) -> u32 {
+    match code {
+        1 => KEY_ESCAPE
+        14 => KEY_BACKSPACE
+        28 => KEY_RETURN
+        103 => KEY_UP
+        108 => KEY_DOWN
+        _ => 0
+    }
 }
 
 @derive(Copy, Eq, Show)
@@ -84,6 +101,15 @@ pub struct PresentStats {
     pub last_latency_ns: u64 = 0
 }
 
+/// When the window was last asked for, first drawn and first lit, on the monotonic clock. 0 for what
+/// has not happened yet, or is never told.
+@derive(Copy, Eq, Show)
+pub struct Opening {
+    pub asked_ns: u64 = 0
+    pub committed_ns: u64 = 0
+    pub presented_ns: u64 = 0
+}
+
 @derive(Copy)
 struct Configure { serial: u32, w: u32, h: u32 }
 
@@ -124,10 +150,12 @@ pub linear struct LayerWindow {
     priv viewporter: u32
     priv presentation: u32
     priv presentation_is_monotonic: bool
+    priv cursor_manager: u32
     priv seat: u32
     priv seat_name: u32
     priv keyboard: u32
     priv pointer: u32
+    priv cursor: u32
     priv screens: Vec<Screen>
 
     priv phase: Phase
@@ -147,10 +175,13 @@ pub linear struct LayerWindow {
     priv preferred_whole: u32
     priv frame_callback: u32
     priv wants_frame: bool
+    /// No buffer was free. Drawing again is pointless until one may be.
+    priv blocked: bool
     priv farewells: Vec<Farewell>
     priv pool: BufferPool
     priv feedbacks: Vec<Feedback>
     priv stats: PresentStats
+    priv opening: Opening
 
     priv keys: blood_sys.Keyboard
     priv has_layout: bool
@@ -172,36 +203,76 @@ pub linear struct LayerWindow {
 
 /// Connects to the compositor's socket at `path`.
 pub fn LayerWindow.connect(path: str, move options: WindowOptions, deadline: blood_ipc_sys.Deadline) -> LayerWindow needs { blood_ipc_sys.Ipc, blood_sys.WlOs, blood_sys.Xkb } fails { WireError } {
-    let s = blood_ipc_sys.Socket.connect(path, deadline) catch { std.os.Errno { code } => fail .Os { code } }
-    LayerWindow.from_fd(s.into_raw_fd(), move options)?
+    let w = LayerWindow.offline(move options)?
+    w.reconnect(path, deadline) catch { e => { w.close(); fail e } }
+    w
 }
 
 /// Takes over the connected socket `fd` and asks the compositor what it has.
 pub fn LayerWindow.from_fd(fd: i32, move options: WindowOptions) -> LayerWindow needs { blood_sys.WlOs, blood_sys.Xkb } fails { WireError } {
-    let keys = blood_sys.Keyboard.create() catch { std.os.Errno { code } => { blood_sys.close_fd(fd); fail .Os { code } } }
-    let timer = blood_sys.Timer.create() catch {
-        std.os.Errno { code } => { keys.close(); blood_sys.close_fd(fd); fail .Os { code } }
-    }
-    let w = LayerWindow {
-        conn: Conn.from_fd(fd), options, registry: 0, setup: 0, ready: false
+    let w = LayerWindow.offline(move options) catch { e => { blood_sys.close_fd(fd); fail e } }
+    w.adopt(fd) catch { e => { w.close(); fail e } }
+    w
+}
+
+/// A window without a compositor. Everything but `reconnect` and `close` fails `.Closed`.
+pub fn LayerWindow.offline(move options: WindowOptions) -> LayerWindow needs { blood_sys.WlOs, blood_sys.Xkb } fails { WireError } {
+    let keys = blood_sys.Keyboard.create() catch { std.os.Errno { code } => fail .Os { code } }
+    let timer = blood_sys.Timer.create() catch { std.os.Errno { code } => { keys.close(); fail .Os { code } } }
+    LayerWindow {
+        conn: Conn.from_fd(-1), options, registry: 0, setup: 0, ready: false
         compositor: 0, shm: 0, shell: 0, fractional_manager: 0, viewporter: 0
-        presentation: 0, presentation_is_monotonic: false
-        seat: 0, seat_name: 0, keyboard: 0, pointer: 0, screens: []
+        presentation: 0, presentation_is_monotonic: false, cursor_manager: 0
+        seat: 0, seat_name: 0, keyboard: 0, pointer: 0, cursor: 0, screens: []
         phase: .Hidden, generation: 0, surface: 0, layer: 0, viewport: 0, fractional: 0
         pending: .None, configured: false, logical_w: 0, logical_h: 0
         scale_120: ONE_SCALE, preferred_120: 0, preferred_whole: 0
-        frame_callback: 0, wants_frame: false, farewells: [], pool: BufferPool.new(), feedbacks: [], stats: PresentStats {}
+        frame_callback: 0, wants_frame: false, blocked: false, farewells: [], pool: BufferPool.new(), feedbacks: []
+        stats: PresentStats {}, opening: Opening {}
         keys, has_layout: false, timer, held: .None, repeat_rate: 25, repeat_delay: 600
         focused_surface: 0, focused_generation: 0, has_received_enter: false, focus_deadline_ns: 0
         pointer_inside: false, pointer_x: 0.0, pointer_y: 0.0, scroll_120: 0, scroll_fixed: 0
     }
+}
+
+/// Connects to the compositor at `path`, after dropping whatever is left of the last one. The window
+/// is hidden, and can be shown once `is_ready`.
+pub fn LayerWindow.reconnect(mut w: LayerWindow, path: str, deadline: blood_ipc_sys.Deadline) needs { blood_ipc_sys.Ipc, blood_sys.WlOs, blood_sys.Xkb } fails { WireError } {
+    w.disconnect()
+    let s = blood_ipc_sys.Socket.connect(path, deadline) catch { std.os.Errno { code } => fail .Os { code } }
+    w.adopt(s.into_raw_fd())?
+}
+
+/// Starts a new connection over `fd`. No id of the old one means anything on it.
+fn LayerWindow.adopt(mut w: LayerWindow, fd: i32) needs { blood_sys.WlOs, blood_sys.Xkb } fails { WireError } {
+    w.disconnect()
+    let old = std.mem.replace(mut w.conn, Conn.from_fd(fd))
+    old.close()
+    w.compositor = 0
+    w.shm = 0
+    w.shell = 0
+    w.fractional_manager = 0
+    w.viewporter = 0
+    w.presentation = 0
+    w.presentation_is_monotonic = false
+    w.cursor_manager = 0
+    w.seat = 0
+    w.keyboard = 0
+    w.pointer = 0
+    w.cursor = 0
+    w.screens.clear()
+    w.surface = 0
+    w.layer = 0
+    w.viewport = 0
+    w.fractional = 0
+    w.frame_callback = 0
+    w.pointer_inside = false
     // On a fresh connection these only queue, so they cannot fail.
     try {
         w.registry = w.conn.get_registry()?
         w.setup = w.conn.sync()?
         w.conn.flush()?
-    } catch { e => { w.close(); fail e } }
-    w
+    } catch { e => { w.disconnect(); fail e } }
 }
 
 pub fn LayerWindow.close(move w: LayerWindow) needs { blood_sys.WlOs, blood_sys.Xkb } {
@@ -212,11 +283,15 @@ pub fn LayerWindow.close(move w: LayerWindow) needs { blood_sys.WlOs, blood_sys.
     conn.close()
 }
 
+/// Whether there is a compositor at the other end, as far as is known.
+pub fn LayerWindow.is_connected(w: LayerWindow) -> bool { w.conn.is_open() }
+
 /// Whether the compositor has named its globals, so that `show` can work.
 pub fn LayerWindow.is_ready(w: LayerWindow) -> bool { w.ready }
 pub fn LayerWindow.phase(w: LayerWindow) -> Phase { w.phase }
 pub fn LayerWindow.has_focus(w: LayerWindow) -> bool { w.has_received_enter }
 pub fn LayerWindow.stats(w: LayerWindow) -> PresentStats { w.stats }
+pub fn LayerWindow.opening(w: LayerWindow) -> Opening { w.opening }
 pub fn LayerWindow.is_repeating(w: LayerWindow) -> bool { w.held is .Some(_) }
 pub fn LayerWindow.buffers(w: LayerWindow) -> view BufferPool { w.pool }
 
@@ -235,6 +310,8 @@ pub fn LayerWindow.show(mut w: LayerWindow) needs { blood_sys.WlOs, blood_sys.Xk
     w.preferred_120 = 0
     w.preferred_whole = 0
     w.wants_frame = true
+    w.blocked = false
+    w.opening = Opening { asked_ns: now_ns() }
     w.has_received_enter = false
     w.focus_deadline_ns = now_ns() + w.options.focus_timeout_ms * 1_000_000
     try { w.create_surfaces()?; w.conn.flush()? } catch { e => { w.disconnect(); fail e } }
@@ -339,7 +416,7 @@ fn LayerWindow.on_event(mut w: LayerWindow, e: Event, mut out: Vec<WindowEvent>)
         .Global { name, iface, version } => w.on_global(name, iface, version)?
         .GlobalRemove { name } => w.on_global_remove(name)?
         .CallbackDone { id } => w.on_callback(id)?
-        .BufferRelease { id } => w.pool.released(mut w.conn, id)?
+        .BufferRelease { id } => { w.blocked = false; w.pool.released(mut w.conn, id)? }
         .SurfaceEnter { id, output } => if id == w.surface { w.set_entered(output, true) }
         .SurfaceLeave { id, output } => if id == w.surface { w.set_entered(output, false) }
         .PreferredBufferScale { id, factor } => if id == w.surface && factor > 0 { w.preferred_whole = factor.to_u32(); w.rescale() }
@@ -357,8 +434,9 @@ fn LayerWindow.on_event(mut w: LayerWindow, e: Event, mut out: Vec<WindowEvent>)
         .PresentDiscarded { id } => w.on_feedback(id, .None)
         .Keymap { id: _, format, fd, size } => {
             w.stop_repeat()
-            // One that does not load leaves the old layout, or a window only the pointer can use.
-            if (try w.keys.load_keymap(fd, size, format)).is_ok() { w.has_layout = true }
+            // One that does not load leaves the old layout, or else the system's own.
+            if (try w.keys.load_keymap(fd, size, format)).is_ok() || w.has_layout { w.has_layout = true; return }
+            w.has_layout = (try w.keys.load_default()).is_ok()
         }
         .KeyboardEnter { id: _, surface } => {
             if surface != w.surface || w.surface == 0 { return }
@@ -381,8 +459,9 @@ fn LayerWindow.on_event(mut w: LayerWindow, e: Event, mut out: Vec<WindowEvent>)
             w.repeat_rate = std.num.clamp(rate, 0, 1000).to_u32()
             w.repeat_delay = std.num.clamp(delay, 0, 60000).to_u32()
         }
-        .PointerEnter { id: _, surface, x, y } => {
+        .PointerEnter { id: _, serial, surface, x, y } => {
             if surface != w.surface || w.surface == 0 { return }
+            w.show_cursor(serial)?
             w.pointer_inside = true
             w.scroll_120 = 0
             w.scroll_fixed = 0
@@ -413,6 +492,7 @@ fn LayerWindow.on_global(mut w: LayerWindow, name: u32, iface: Iface, advertised
         .FractionalManager => w.fractional_manager
         .Viewporter => w.viewporter
         .Presentation => w.presentation
+        .CursorShapeManager => w.cursor_manager
         .Seat => w.seat
         _ => 0
     }
@@ -425,6 +505,7 @@ fn LayerWindow.on_global(mut w: LayerWindow, name: u32, iface: Iface, advertised
         .FractionalManager => w.fractional_manager = id
         .Viewporter => w.viewporter = id
         .Presentation => w.presentation = id
+        .CursorShapeManager => w.cursor_manager = id
         .Seat => { w.seat = id; w.seat_name = name }
         .Output => w.screens.push(Screen { name, id, scale: 1, entered: false })
         _ => {}
@@ -458,10 +539,18 @@ fn LayerWindow.on_capabilities(mut w: LayerWindow, now: u32) needs { blood_sys.W
     let has_pointer = now & SEAT_POINTER != 0
     if has_pointer && w.pointer == 0 { w.pointer = w.conn.get_pointer(w.seat)? }
     if !has_pointer && w.pointer != 0 {
+        if w.cursor != 0 { w.conn.destroy_cursor_shape(w.cursor)?; w.cursor = 0 }
         w.conn.release_device(w.pointer)?
         w.pointer = 0
         w.pointer_inside = false
     }
+}
+
+/// Gives the pointer the usual arrow. Without this it keeps the look of whatever it was over.
+fn LayerWindow.show_cursor(mut w: LayerWindow, serial: u32) needs { blood_sys.WlOs } fails { WireError } {
+    if w.cursor_manager == 0 || w.pointer == 0 { return }
+    if w.cursor == 0 { w.cursor = w.conn.get_cursor_shape(w.cursor_manager, w.pointer)? }
+    w.conn.set_cursor_shape(w.cursor, serial, CURSOR_DEFAULT)?
 }
 
 fn LayerWindow.on_callback(mut w: LayerWindow, id: u32) needs { blood_sys.WlOs } fails { WireError } {
@@ -471,6 +560,7 @@ fn LayerWindow.on_callback(mut w: LayerWindow, id: u32) needs { blood_sys.WlOs }
     let gone = w.farewells[i].generation
     let _ = w.farewells.try_remove(i)
     w.pool.forget_surfaces(mut w.conn, gone)?
+    w.blocked = false
     if w.phase == .Closing && gone == w.generation { w.phase = .Hidden }
 }
 
@@ -480,7 +570,9 @@ fn LayerWindow.on_feedback(mut w: LayerWindow, id: u32, at_ns: Option<u64>) {
     let _ = w.feedbacks.try_remove(i)
     let .Some(at) = at_ns else { w.stats.discarded += 1; return }
     w.stats.presented += 1
-    if w.presentation_is_monotonic && at > sent { w.stats.last_latency_ns = at - sent }
+    if !w.presentation_is_monotonic || at <= sent { return }
+    w.stats.last_latency_ns = at - sent
+    if w.opening.presented_ns == 0 { w.opening.presented_ns = at }
 }
 
 fn LayerWindow.set_entered(mut w: LayerWindow, output: u32, entered: bool) {
@@ -495,7 +587,13 @@ fn LayerWindow.apply_configure(mut w: LayerWindow) needs { blood_sys.WlOs } fail
     w.conn.ack_configure(w.layer, c.serial)?
     w.logical_w = if c.w == 0 || c.w > MAX_LOGICAL { w.options.w } else { c.w }
     w.logical_h = if c.h == 0 || c.h > MAX_LOGICAL { w.options.h } else { c.h }
+    // Too much to hold two of even at the lowest scale, so it cannot be a window like this one.
+    if !fits(w.logical_w, w.logical_h, ONE_SCALE) {
+        w.logical_w = std.num.min(w.logical_w, w.options.w)
+        w.logical_h = std.num.min(w.logical_h, w.options.h)
+    }
     w.configured = true
+    w.blocked = false
     w.wants_frame = true
     w.rescale()
     let size = w.frame_size()
@@ -513,22 +611,23 @@ fn LayerWindow.rescale(mut w: LayerWindow) {
     if w.viewport != 0 {
         if w.preferred_120 != 0 { scale = std.num.clamp(w.preferred_120, 30, MAX_SCALE) }
     } else if w.conn.version_of(w.surface) < 3 { scale = ONE_SCALE }
-    // Two buffers of the size must fit the limit. A lower scale is blurred, not wrong.
-    while scale > ONE_SCALE && frame_bytes(w.logical_w, w.logical_h, scale) > MAX_MAPPED_BYTES / 2 {
-        scale = std.num.max(scale.saturating_sub(ONE_SCALE), ONE_SCALE)
-    }
-    if scale != w.scale_120 { w.scale_120 = scale; w.wants_frame = true }
+    // A lower scale is blurred, not wrong.
+    while scale > ONE_SCALE && !fits(w.logical_w, w.logical_h, scale) { scale = std.num.max(scale.saturating_sub(ONE_SCALE), ONE_SCALE) }
+    if scale != w.scale_120 { w.scale_120 = scale; w.wants_frame = true; w.blocked = false }
 }
 
-priv fn frame_bytes(w: u32, h: u32, scale_120: u32) -> u64 {
-    to_physical(w, scale_120).to_u64() * to_physical(h, scale_120).to_u64() * 4
+/// Whether no side is too long, and two buffers of the size stay within the limit.
+priv fn fits(w: u32, h: u32, scale_120: u32) -> bool {
+    let pw = to_physical(w, scale_120)
+    let ph = to_physical(h, scale_120)
+    pw <= MAX_DIM && ph <= MAX_DIM && pw.to_u64() * ph.to_u64() * 4 <= MAX_MAPPED_BYTES / 2
 }
 
 /// The size `present` expects.
 pub fn LayerWindow.frame_size(w: LayerWindow) -> FrameSize {
     FrameSize {
-        w: std.num.max(to_physical(w.logical_w, w.scale_120), 1)
-        h: std.num.max(to_physical(w.logical_h, w.scale_120), 1)
+        w: std.num.clamp(to_physical(w.logical_w, w.scale_120), 1, MAX_DIM)
+        h: std.num.clamp(to_physical(w.logical_h, w.scale_120), 1, MAX_DIM)
         logical_w: w.logical_w, logical_h: w.logical_h, scale_120: w.scale_120
     }
 }
@@ -536,24 +635,28 @@ pub fn LayerWindow.frame_size(w: LayerWindow) -> FrameSize {
 /// Asks for another frame, when what the window shows has changed.
 pub fn LayerWindow.request_frame(mut w: LayerWindow) { if w.phase is .AwaitConfigure | .Mapped { w.wants_frame = true } }
 
-/// Whether it is time to draw: something changed, the size is known, and the screen has taken the
-/// last frame.
-pub fn LayerWindow.is_frame_due(w: LayerWindow) -> bool { w.configured && w.wants_frame && w.frame_callback == 0 }
+/// Whether it is time to draw: something changed, the size is known, the screen has taken the last
+/// frame and a buffer may be free.
+pub fn LayerWindow.is_frame_due(w: LayerWindow) -> bool { w.configured && w.wants_frame && w.frame_callback == 0 && !w.blocked }
+
+/// Whether the last frame found every buffer in use. It is due again once one comes back.
+pub fn LayerWindow.is_blocked(w: LayerWindow) -> bool { w.blocked }
 
 /// Shows `pixels`, premultiplied ARGB of `frame_size`. False when every buffer is still in use:
-/// the frame stays due, and a release will come through `pump`.
+/// the frame is put off until `pump` hears of one that is not, and events go on meanwhile.
 pub fn LayerWindow.present(mut w: LayerWindow, pixels: [u32]) -> bool needs { blood_sys.WlOs, blood_sys.Xkb } fails { WireError } {
     if !w.configured { return false }
     let size = w.frame_size()
     if pixels.len() != size.w.to_u64() * size.h.to_u64() { return false }
     try {
-        let .Some(buffer) = w.pool.acquire(mut w.conn, w.shm, size.w, size.h)? else { w.conn.flush()?; return false }
+        let .Some(buffer) = w.pool.acquire(mut w.conn, w.shm, size.w, size.h)? else { w.blocked = true; w.conn.flush()?; return false }
         w.pool.write(buffer, pixels)
         w.commit_buffer(buffer, size)?
         w.conn.flush()?
     } catch { e => { w.disconnect(); fail e } }
     w.phase = .Mapped
     w.wants_frame = false
+    if w.opening.committed_ns == 0 { w.opening.committed_ns = now_ns() }
     true
 }
 
@@ -581,12 +684,14 @@ fn LayerWindow.has_focus_on(w: LayerWindow, surface: u32) -> bool {
 }
 
 fn LayerWindow.on_key(mut w: LayerWindow, code: u32, pressed: bool, mut out: Vec<WindowEvent>) needs { blood_sys.WlOs, blood_sys.Xkb } {
-    if !w.has_focus_on(w.surface) || !w.has_layout { return }
+    if !w.has_focus_on(w.surface) { return }
     if !pressed {
         if w.held is .Some(h) && h.code == code { w.stop_repeat() }
         return
     }
-    let key = w.keys.key(code, true) catch { std.os.Errno { .. } => { return } }
+    let key = if w.has_layout { w.keys.key(code, true) catch { std.os.Errno { .. } => { return } } } else {
+        blood_sys.KeyMeaning { sym: bare_key(code), mods: blood_sys.Modifiers.from_bits(0), repeats: true, text: "" }
+    }
     // A modifier, or a dead key that waits for the next one: nothing to repeat or to tell.
     if key.repeats { w.stop_repeat() }
     if key.sym == 0 && key.text.len() == 0 { return }
@@ -631,20 +736,50 @@ fn LayerWindow.end_scroll(mut w: LayerWindow, mut out: Vec<WindowEvent>) {
     if steps != 0 && w.pointer_inside { out.push(.Scrolled { steps_120: steps }) }
 }
 
+/// Adds the two descriptors to poll and what for, ending with the connection's and the key timer's.
+/// Hand what poll said of the first to `on_poll`.
+pub fn LayerWindow.interest(w: LayerWindow, mut fds: Vec<i32>, mut events: Vec<i32>) {
+    fds.push(w.conn.fd())
+    events.push(blood_ipc_sys.POLLIN | (if w.conn.wants_write() { blood_ipc_sys.POLLOUT } else { 0 }))
+    fds.push(w.timer.fd())
+    events.push(blood_ipc_sys.POLLIN)
+}
+
+/// How long until `pump` has something to do by itself, or -1.
+pub fn LayerWindow.timeout_ms(w: LayerWindow) -> i32 {
+    if !(w.phase is .AwaitConfigure | .Mapped) || w.has_received_enter { return -1 }
+    ((w.focus_deadline_ns.saturating_sub(now_ns()) + 999_999) / 1_000_000).to_i32()
+}
+
+/// How often to pump a connection that poll says is over. What it still holds comes in parts.
+const LAST_PUMPS: u64 = 8
+
+/// Pumps after a poll that said `revents` of the connection. One that hung up is over once what it
+/// sent has been read, and fails even if reading alone would not have shown it.
+pub fn LayerWindow.on_poll(mut w: LayerWindow, revents: i32, mut out: Vec<WindowEvent>) needs { blood_sys.WlOs, blood_sys.Xkb } fails { WireError } {
+    w.pump(mut out)?
+    if revents & blood_ipc_sys.POLL_FAULT == 0 { return }
+    for _ in 0..LAST_PUMPS { w.pump(mut out)? }
+    w.disconnect()
+    fail .Closed
+}
+
 /// Waits until something arrives, a key repeats or `timeout_ms` passes (a negative one never does),
 /// and handles it.
 pub fn LayerWindow.wait(mut w: LayerWindow, mut out: Vec<WindowEvent>, timeout_ms: i32) needs { blood_ipc_sys.Ipc, blood_sys.WlOs, blood_sys.Xkb } fails { WireError } {
+    // Poll passes over a closed descriptor, and could wait for ever.
+    if !w.conn.is_open() { fail .Closed }
     let timeout = timeout_ms
-    if w.phase is .AwaitConfigure | .Mapped && !w.has_received_enter {
-        let left = ((w.focus_deadline_ns.saturating_sub(now_ns()) + 999_999) / 1_000_000).to_i32()
-        if timeout < 0 || left < timeout { timeout = left }
-    }
-    let want = blood_ipc_sys.POLLIN | (if w.conn.wants_write() { blood_ipc_sys.POLLOUT } else { 0 })
+    let left = w.timeout_ms()
+    if left >= 0 && (timeout < 0 || left < timeout) { timeout = left }
+    let fds: Vec<i32> = []
+    let events: Vec<i32> = []
+    w.interest(mut fds, mut events)
     let got: [i32; 2] = [0, 0]
-    blood_ipc_sys.poll_many([w.conn.fd(), w.timer.fd()], [want, blood_ipc_sys.POLLIN], mut got, timeout) catch {
+    blood_ipc_sys.poll_many(fds, events, mut got, timeout) catch {
         std.os.Errno { code } => { w.disconnect(); fail .Os { code } }
     }
-    w.pump(mut out)?
+    w.on_poll(got[0], mut out)?
 }
 
 /// Waits for the compositor to name its globals, and fails unless it has what a window takes.

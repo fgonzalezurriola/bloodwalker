@@ -521,3 +521,18 @@ test "frecency survives a save, privately and without leftovers" {
         assert FrecencyStore.load(path)?.len() == 0
     }
 }
+
+test "a store that is no ordinary file, or far too large, is refused at once" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let t = std.r#test.TempDir.with_prefix("bw-usage")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        assert (try FrecencyStore.load("/dev/zero")).is_err()
+        assert (try FrecencyStore.load(t.path())).is_err()
+        assert FrecencyStore.load(t.join("none")?)?.len() == 0
+        let path = t.join("big")?
+        std.sys.write_text(path, "#".repeat(4194304))?
+        assert FrecencyStore.load(path)?.len() == 0
+        std.sys.write_text(path, "#".repeat(4194305))?
+        assert (try FrecencyStore.load(path)).is_err()
+    }
+}

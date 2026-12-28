@@ -85,40 +85,47 @@ static int32_t read_all(int fd, char *into, size_t size) {
     return 0;
 }
 
-static int32_t replace_keymap(struct keyboard *k, int fd, uint32_t size, uint32_t format) {
-    if (format != KEYMAP_XKB_V1) return ENOTSUP;
-    if (size == 0 || size > MAX_KEYMAP) return EINVAL;
-    char *text = malloc(size);
-    if (!text) return ENOMEM;
-    int32_t err = read_all(fd, text, size);
-    struct xkb_keymap *keymap = NULL;
-    struct xkb_state *state = NULL;
-    if (!err) {
-        /* The size counts a closing NUL, which is not part of the text. */
-        keymap = xkb_keymap_new_from_buffer(k->context, text, strnlen(text, size), XKB_KEYMAP_FORMAT_TEXT_V1,
-                                            XKB_KEYMAP_COMPILE_NO_FLAGS);
-        if (!keymap) err = EINVAL;
+/* Takes `keymap`, which may be NULL for one that did not compile, and puts it in use. */
+static int32_t use_keymap(struct keyboard *k, struct xkb_keymap *keymap) {
+    if (!keymap) return EINVAL;
+    struct xkb_state *state = xkb_state_new(keymap);
+    if (!state) {
+        xkb_keymap_unref(keymap);
+        return ENOMEM;
     }
-    free(text);
-    if (!err) {
-        state = xkb_state_new(keymap);
-        if (!state) err = ENOMEM;
-    }
-    if (err) {
-        xkb_keymap_unref(keymap); /* NULL is fine */
-        return err;
-    }
-    xkb_state_unref(k->state);
+    xkb_state_unref(k->state); /* NULL is fine */
     xkb_keymap_unref(k->keymap);
     k->state = state;
     k->keymap = keymap;
     return 0;
 }
 
+static int32_t replace_keymap(struct keyboard *k, int fd, uint32_t size, uint32_t format) {
+    if (format != KEYMAP_XKB_V1) return ENOTSUP;
+    if (size == 0 || size > MAX_KEYMAP) return EINVAL;
+    char *text = malloc(size);
+    if (!text) return ENOMEM;
+    int32_t err = read_all(fd, text, size);
+    /* The size counts a closing NUL, which is not part of the text. */
+    if (!err)
+        err = use_keymap(k, xkb_keymap_new_from_buffer(k->context, text, strnlen(text, size), XKB_KEYMAP_FORMAT_TEXT_V1,
+                                                       XKB_KEYMAP_COMPILE_NO_FLAGS));
+    free(text);
+    return err;
+}
+
 /* Takes `fd` and closes it whatever happens. A keymap that cannot be used leaves the old one. */
 int32_t bw_xkb_load_keymap(uint64_t handle, int32_t fd, uint32_t size, uint32_t format) {
     int32_t err = replace_keymap((struct keyboard *)(uintptr_t)handle, fd, size, format);
     close(fd);
+    bw_xkb_reset_compose(handle);
+    return err;
+}
+
+/* The system's default layout, which XKB_DEFAULT_LAYOUT and its like choose. */
+int32_t bw_xkb_load_default(uint64_t handle) {
+    struct keyboard *k = (struct keyboard *)(uintptr_t)handle;
+    int32_t err = use_keymap(k, xkb_keymap_new_from_names(k->context, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS));
     bw_xkb_reset_compose(handle);
     return err;
 }

@@ -8,9 +8,10 @@ pub fn implemented_version(iface: Iface) -> u32 {
         .LayerShell => 5
         .Seat => 9
         .Output => 4
+        .CursorShapeManager => 2
         .FractionalManager | .Viewporter | .Presentation => 1
         .Display | .Registry | .Callback | .ShmPool | .Buffer | .Surface | .LayerSurface | .Keyboard | .Pointer => 0
-        .FractionalScale | .Viewport | .PresentationFeedback => 0
+        .FractionalScale | .Viewport | .PresentationFeedback | .CursorShapeDevice => 0
     }
 }
 
@@ -24,12 +25,13 @@ pub fn global_name(iface: Iface) -> str {
         .FractionalManager => "wp_fractional_scale_manager_v1"
         .Viewporter => "wp_viewporter"
         .Presentation => "wp_presentation"
+        .CursorShapeManager => "wp_cursor_shape_manager_v1"
         _ => ""
     }
 }
 
-const GLOBALS: [Iface; 8] = [
-    .Compositor, .Shm, .LayerShell, .Seat, .Output, .FractionalManager, .Viewporter, .Presentation
+const GLOBALS: [Iface; 9] = [
+    .Compositor, .Shm, .LayerShell, .Seat, .Output, .FractionalManager, .Viewporter, .Presentation, .CursorShapeManager
 ]
 
 /// The global a registry calls `name`, when this client uses it.
@@ -69,7 +71,7 @@ pub enum Event {
     KeyModifiers { id: u32, depressed: u32, latched: u32, locked: u32, group: u32 }
     /// `rate` keys a second after `delay` milliseconds.
     KeyRepeat { id: u32, rate: i32, delay: i32 }
-    PointerEnter { id: u32, surface: u32, x: i32, y: i32 }
+    PointerEnter { id: u32, serial: u32, surface: u32, x: i32, y: i32 }
     PointerLeave { id: u32, surface: u32 }
     PointerMotion { id: u32, x: i32, y: i32 }
     PointerButton { id: u32, button: u32, pressed: bool }
@@ -171,6 +173,7 @@ priv fn read_event(f: Frame, body: [u8]) -> Option<Event> {
             _ => .None
         }
         .Display | .Compositor | .Shm | .ShmPool | .LayerShell | .FractionalManager | .Viewporter | .Viewport => .None
+        .CursorShapeManager | .CursorShapeDevice => .None
     }
 }
 
@@ -209,7 +212,7 @@ priv fn read_pointer(f: Frame, mut a: Args) -> Option<Event> {
         0 => {
             let surface = a.uint()
             let x = a.int()
-            .Some(.PointerEnter { id, surface, x, y: a.int() })
+            .Some(.PointerEnter { id, serial: first, surface, x, y: a.int() })
         }
         1 => .Some(.PointerLeave { id, surface: a.uint() })
         2 => {
@@ -369,6 +372,20 @@ pub fn Conn.get_keyboard(mut c: Conn, seat: u32) -> u32 needs { blood_sys.WlOs }
     c.send(seat, .Seat, 1, 1, [id])?
     id
 }
+
+/// The arrow every theme has.
+pub const CURSOR_DEFAULT: u32 = 1
+
+pub fn Conn.get_cursor_shape(mut c: Conn, manager: u32, pointer: u32) -> u32 needs { blood_sys.WlOs } fails { WireError } {
+    let id = c.make(manager, .CursorShapeDevice)?
+    c.send(manager, .CursorShapeManager, 1, 1, [id, pointer])?
+    id
+}
+/// Sets how the pointer looks over the surface it entered with `serial`.
+pub fn Conn.set_cursor_shape(mut c: Conn, device: u32, serial: u32, shape: u32) needs { blood_sys.WlOs } fails { WireError } {
+    c.send(device, .CursorShapeDevice, 1, 1, [serial, shape])?
+}
+pub fn Conn.destroy_cursor_shape(mut c: Conn, device: u32) needs { blood_sys.WlOs } fails { WireError } { c.end(device, .CursorShapeDevice, 1, 0)? }
 
 /// Lets go of a seat, keyboard, pointer or output. Older versions have no request for that, and
 /// the object then stays, unused, for as long as the connection.

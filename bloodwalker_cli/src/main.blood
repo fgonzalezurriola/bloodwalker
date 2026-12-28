@@ -1,0 +1,137 @@
+namespace bloodwalker_cli
+
+const USAGE: str = """
+    usage: bloodwalker [toggle | open] [--mode all|apps|t3|windows|calc|clipboard]
+           bloodwalker close | reload | reload-clip | ping | stats | quit
+
+    Tells bloodwalkerd what to do, and `toggle` when told nothing. `toggle` and `open` start it when it is
+    not running; the bloodwalkerd next to this program is the one that is started. -m is short for --mode.
+
+    """
+
+struct BadUsage { why: str }
+
+/// One command, checked, and how to say it to the daemon.
+@derive(Eq, Show)
+struct Command {
+    /// Empty when only the usage is asked for.
+    name: str
+    mode: str = "all"
+}
+
+const MODES: [str; 6] = ["all", "apps", "t3", "windows", "calc", "clipboard"]
+const PLAIN: [str; 6] = ["close", "reload", "reload-clip", "ping", "stats", "quit"]
+
+fn Command.takes_mode(c: Command) -> bool { c.name == "toggle" || c.name == "open" }
+
+fn Command.line(c: Command) -> str { if c.takes_mode() { "${c.name} ${c.mode}" } else { c.name.clone() } }
+
+/// Reads the arguments. The daemon also takes a mode as a word, so it may stand here as one.
+priv fn parse_command(argv: Vec<str>) -> Command fails { BadUsage } {
+    let name = ""
+    let mode = ""
+    let i: u64 = 0
+    while i < argv.len() {
+        let arg = argv[i].clone()
+        i += 1
+        if arg == "--help" || arg == "-h" || arg == "help" { return Command { name: "" } }
+        let given: Option<str> = .None
+        if arg == "--mode" || arg == "-m" {
+            given = argv.get_cloned(i)
+            if given is .None { fail BadUsage { why: "$arg needs a mode" } }
+            i += 1
+        } else if arg.starts_with("--mode=") { given = .Some(arg[7..].clone()) }
+        else if arg.starts_with("-") { fail BadUsage { why: "unknown option $arg" } }
+        else if name.len() == 0 { name = arg; continue }
+        else { given = .Some(arg) }
+        if given is .Some(m) {
+            if mode.len() > 0 { fail BadUsage { why: "more than one mode" } }
+            if !MODES.any({ known => known == m }) { fail BadUsage { why: "unknown mode $m" } }
+            mode = m.clone()
+        }
+    }
+    let c = Command { name: if name.len() == 0 { "toggle" } else { name }, mode: if mode.len() == 0 { "all" } else { mode.clone() } }
+    if !c.takes_mode() {
+        if !PLAIN.any({ known => known == c.name }) { fail BadUsage { why: "unknown command ${c.name}" } }
+        if mode.len() > 0 { fail BadUsage { why: "${c.name} takes no mode" } }
+    }
+    c
+}
+
+/// How long the daemon gets to answer. It does nothing slow before it does.
+const ANSWER_MS: u64 = 1000
+/// How long a daemon that was just started gets before it answers, and how often to ask.
+const START_MS: u64 = 3000
+const RETRY_MS: i64 = 5
+const MAX_ANSWER: u64 = 65536
+
+@derive(Copy)
+enum Failure {
+    /// Nobody listens. Nothing was sent.
+    NotRunning
+    /// The command may or may not have been carried out.
+    Lost { code: i32 }
+}
+
+/// Sends one command and returns the answer, without its newline.
+priv fn ask(path: str, line: str, deadline: blood_ipc_sys.Deadline) -> str needs { blood_ipc_sys.Ipc } fails { Failure } {
+    let s = blood_ipc_sys.Socket.connect(path, deadline) catch {
+        std.os.Errno { code } => fail if code == std.os.ENOENT || code == std.os.ECONNREFUSED { Failure.NotRunning } else { Failure.Lost { code } }
+    }
+    defer blood_ipc_sys.Socket.close(move s)
+    let answer = std.bytes.Bytes.new()
+    try {
+        s.send_all("$line\n", deadline)?
+        s.read_line(mut answer, MAX_ANSWER, deadline)?
+    } catch { std.os.Errno { code } => fail .Lost { code } }
+    std.text.from_utf8_lossy(answer).trim()
+}
+
+/// Starts the daemon that stands next to this program.
+priv fn start_daemon() needs { blood_ipc_sys.Ipc } fails { BadUsage } {
+    let .Some(exe) = blood_ipc_sys.self_exe() else { fail BadUsage { why: "cannot tell where bloodwalkerd is" } }
+    let program = std.path.join(std.path.parent(exe) ?? "", "bloodwalkerd")
+    if !blood_ipc_sys.is_executable(program) { fail BadUsage { why: "not running, and there is no $program to start" } }
+    let _ = blood_ipc_sys.spawn_detached(program, [program.clone()], "") catch { e => fail BadUsage { why: "could not start $program: ${e.message()}" } }
+}
+
+/// Has the daemon do `c`, starting it if that makes sense, and returns the answer.
+priv fn tell(c: Command, path: str) -> str needs { blood_ipc_sys.Ipc, std.sys.Clock } fails { BadUsage } {
+    let first = try ask(path, c.line(), blood_ipc_sys.Deadline.after_ms(ANSWER_MS))
+    match first {
+        .Ok(answer) => return answer.clone()
+        // What was sent may have been done. A toggle sent again would undo it.
+        .Err(.Lost { code }) => fail BadUsage { why: "no answer from bloodwalkerd: ${std.os.Errno { code }.message()}" }
+        .Err(.NotRunning) => {}
+    }
+    if !c.takes_mode() { fail BadUsage { why: "bloodwalkerd is not running" } }
+    start_daemon()?
+    // It is closed now, so opening is what a toggle means. Opening twice does no harm.
+    let open = Command { name: "open", mode: c.mode.clone() }.line()
+    let deadline = blood_ipc_sys.Deadline.after_ms(START_MS)
+    while deadline.left_ms() > 0 {
+        std.sys.Clock.sleep(std.time.millis(RETRY_MS))
+        let again = try ask(path, open, deadline)
+        if again is .Ok(answer) { return answer.clone() }
+    }
+    fail BadUsage { why: "bloodwalkerd did not start; run it by itself to see why" }
+}
+
+priv fn run(argv: Vec<str>, runtime_dir: str) -> u8 needs { blood_ipc_sys.Ipc, std.sys.Clock, std.sys.Stdio } {
+    try {
+        let c = parse_command(argv)?
+        if c.name.len() == 0 { std.sys.Stdio.write_out(USAGE)?; return 0 }
+        if !runtime_dir.starts_with("/") { fail BadUsage { why: "XDG_RUNTIME_DIR is not set" } }
+        let answer = tell(c, std.path.join(runtime_dir, blood_ipc_sys.SOCKET_NAME))?
+        if answer.starts_with("err ") { fail BadUsage { why: answer[4..].clone() } }
+        if c.name == "ping" || c.name == "stats" { std.sys.Stdio.write_out("$answer\n")? }
+        0
+    } catch {
+        BadUsage { why } => { std.sys.Stdio.eprintln("bloodwalker: $why"); 1 }
+        std.sys.IoError { .. } => 1
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, blood_ipc_sys.Ipc } { run(std.os.args(), std.sys.Env.var("XDG_RUNTIME_DIR") ?? "") }
+}

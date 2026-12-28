@@ -1,17 +1,25 @@
 namespace bloodwalker
 
 const USAGE: str = """
-    usage: bloodwalker query <text> [--provider all|desktop|t3|windows] [--limit N] [--niri-socket PATH|auto]
-           bloodwalker exec <id> [--dry-run] [--niri-socket PATH|auto] [--t3-bin PATH]
-           bloodwalker gui [--query TEXT] [--dry-run] [--niri-socket PATH|auto] [--t3-bin PATH]
-           bloodwalker render-png <out.png> [--query TEXT] [--width 680] [--height 480] [--scale 1.0]
-                                  [--select N] [--fixture] [--niri-socket PATH|auto]
-           bloodwalker bench [--items 10000] [--iters 200]
+    usage: bloodwalker-tool query <text> [--provider NAME] [--mode MODE] [--limit N] [--niri-socket PATH|auto]
+           bloodwalker-tool exec <id> [--dry-run] [--confirm] [--niri-socket PATH|auto] [--t3-bin PATH]
+           bloodwalker-tool gui [--query TEXT] [--mode MODE] [--dry-run] [--niri-socket PATH|auto] [--t3-bin PATH]
+           bloodwalker-tool render-png <out.png> [--query TEXT] [--mode MODE] [--width 680] [--height 480]
+                                  [--scale 1.0] [--select N] [--enter] [--fixture] [--niri-socket PATH|auto]
+           bloodwalker-tool clip-ingest [--mime TYPE]
+           bloodwalker-tool daemon [--niri-socket PATH|auto] [--t3-bin PATH]
+           bloodwalker-tool bench [--items 10000] [--iters 200]
 
-    `gui` opens the launcher on the current Wayland session, and `render-png` draws it into a file,
-    with made-up entries for --fixture.
+    MODE is all, apps, t3, windows, calc or clipboard; NAME is all, desktop, t3, windows, clipboard or
+    system. `gui` opens the launcher once on the current Wayland session, `daemon` keeps it ready for
+    `bloodwalker`, and `render-png` draws it into a file, with made-up entries for --fixture and as after
+    one press of Enter for --enter. `clip-ingest` keeps what it reads in the clipboard's history, for:
+           wl-paste --watch bloodwalker-tool clip-ingest
+           wl-paste --type image/png --watch bloodwalker-tool clip-ingest --mime image/png
+    `exec` needs --confirm for what cannot be undone.
     T3 threads open with /opt/t3code-nightly-bin/t3code unless --t3-bin names another program.
-    In a query, `$$` searches windows, `t:` or `@t` T3 threads, and a leading `'` an exact phrase.
+    In a query, `$$` searches windows, `t:` or `@t` T3 threads, `:` the clipboard, `>` the system, `=` works
+    out a sum, and a leading `'` searches for an exact phrase.
 
     """
 
@@ -29,12 +37,14 @@ struct Args {
     t3_bin: str = T3_PROGRAM
     query: str = ""
     fixture: bool = false
+    confirm: bool = false
+    mime: str = ""
     still: StillOptions = StillOptions {}
 }
 
-const VALUE_OPTIONS: [str; 11] = [
+const VALUE_OPTIONS: [str; 13] = [
     "--provider", "--limit", "--items", "--iters", "--niri-socket", "--t3-bin"
-    "--query", "--width", "--height", "--scale", "--select"
+    "--query", "--width", "--height", "--scale", "--select", "--mode", "--mime"
 ]
 
 priv fn parse_args(argv: Vec<str>) -> Args fails { BadUsage } {
@@ -48,6 +58,8 @@ priv fn parse_args(argv: Vec<str>) -> Args fails { BadUsage } {
         if arg == "--" { only_words = true; continue }
         if arg == "--dry-run" { a.dry_run = true; continue }
         if arg == "--fixture" { a.fixture = true; continue }
+        if arg == "--confirm" { a.confirm = true; continue }
+        if arg == "--enter" { a.still.is_entered = true; continue }
         if !VALUE_OPTIONS.any({ o => o == arg }) {
             fail BadUsage { why: "unknown option $arg" }
         }
@@ -64,10 +76,17 @@ priv fn parse_args(argv: Vec<str>) -> Args fails { BadUsage } {
             "--height" => a.still.h = parse_side(arg, value)?
             "--scale" => a.still.scale_120 = parse_scale(value)?
             "--select" => a.still.select = parse_count(arg, value, 0)?
+            "--mode" => a.still.mode = parse_mode(value)?
+            "--mime" => a.mime = value
             _ => a.niri_socket = value
         }
     }
     a
+}
+
+priv fn parse_mode(name: str) -> Mode fails { BadUsage } {
+    let .Some(mode) = Mode.parse(name) else { fail BadUsage { why: "unknown mode $name" } }
+    mode
 }
 
 priv fn parse_count(option: str, value: str, least: u64) -> u64 fails { BadUsage } {
@@ -76,9 +95,12 @@ priv fn parse_count(option: str, value: str, least: u64) -> u64 fails { BadUsage
     n
 }
 
+/// The largest side a compositor is taken seriously for.
+const MAX_STILL_SIDE: u64 = 8192
+
 priv fn parse_side(option: str, value: str) -> u32 fails { BadUsage } {
     let n = parse_count(option, value, 1)?
-    if n > 4096 { fail BadUsage { why: "$option must be from 1 to 4096" } }
+    if n > MAX_STILL_SIDE { fail BadUsage { why: "$option must be from 1 to $MAX_STILL_SIDE" } }
     n.to_u32()
 }
 
@@ -95,6 +117,8 @@ priv fn provider_kinds(name: str) -> u64 fails { BadUsage } {
         "desktop" => ProviderKind.Desktop.bit()
         "t3" => ProviderKind.T3Thread.bit()
         "windows" => ProviderKind.NiriWindow.bit()
+        "clipboard" => ProviderKind.Clipboard.bit()
+        "system" => ProviderKind.System.bit()
         _ => fail BadUsage { why: "unknown provider $name" }
     }
 }
@@ -102,47 +126,13 @@ priv fn provider_kinds(name: str) -> u64 fails { BadUsage } {
 /// Everything loaded for one command, and what could not be.
 struct Loaded { snapshot: Snapshot, notes: Vec<str> }
 
-priv fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
-
-/// Where uses are kept, or `.None` without an absolute directory to keep them in.
-priv fn usage_path(session: Session) -> Option<str> {
-    if !session.data_home.starts_with("/") { return .None }
-    .Some(std.path.join(session.data_home, "bloodwalker/frecency.tsv"))
-}
-
-priv fn load_usage(session: Session, mut notes: Vec<str>) -> blood_fff.FrecencyStore needs { std.sys.Fs } {
-    let .Some(path) = usage_path(session) else { return blood_fff.FrecencyStore.new() }
-    blood_fff.FrecencyStore.load(path) catch {
-        std.sys.IoError { kind, path } => { notes.push("$path: ${kind.message()}"); blood_fff.FrecencyStore.new() }
-    }
-}
-
-/// Reads the providers in `kinds`. One that fails leaves a note and the others still answer.
+/// Reads the providers in `kinds`, once.
 priv fn load_snapshot(session: Session, kinds: u64) -> Loaded needs { blood_ipc_sys.Ipc, blood_sys.Sqlite, std.sys.Clock, std.sys.Fs } {
-    let notes: Vec<str> = []
-    let entries: Vec<Entry> = []
-    let now = unix_now()
-    if kinds & ProviderKind.Desktop.bit() != 0 {
-        let scan = scan_desktop(session)
-        for app in scan.apps { entries.push(app.to_entry()) }
-        for p in scan.problems { notes.push("skipped $p") }
-    }
-    if kinds & ProviderKind.T3Thread.bit() != 0 {
-        let source = T3Source.new(t3_data_dir(session))
-        if source.refresh_settled() is .Stale { why } { notes.push(why.message()) }
-        for e in move source.entries(now) { entries.push(e) }
-        source.close()
-    }
-    if kinds & ProviderKind.NiriWindow.bit() != 0 {
-        let asked = try list_windows(session.niri_socket)
-        match asked {
-            .Ok(windows) => { for w in windows { entries.push(w.to_entry()) } }
-            .Err(why) => notes.push(why.message())
-        }
-        link_window_icons(mut entries)
-    }
-    let usage = load_usage(session, mut notes)
-    Loaded { snapshot: Snapshot.build(move entries, usage, now), notes }
+    let s = Sources.new(session)
+    let notes = s.refresh(kinds)
+    let snapshot = s.snapshot()
+    s.close()
+    Loaded { snapshot, notes }
 }
 
 /// `text` with control characters shown as spaces, so a title cannot drive the terminal.
@@ -168,7 +158,7 @@ priv fn mark_title(title: str, spans: [blood_fff.HighlightSpan]) -> str {
 }
 
 priv fn run_query(a: Args, session: Session) -> u8 needs { blood_ipc_sys.Ipc, blood_sys.Sqlite, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { BadUsage, std.sys.IoError } {
-    let route = route_query(std.text.join(a.words, " "))
+    let route = route_query(std.text.join(a.words, " "), a.still.mode)
     let kinds = route.kinds & provider_kinds(a.provider)?
     let began = std.perf.now_ns()
     let loaded = load_snapshot(session, kinds)
@@ -178,6 +168,7 @@ priv fn run_query(a: Args, session: Session) -> u8 needs { blood_ipc_sys.Ipc, bl
     loaded.snapshot.corpus.search(route.text, blood_fff.SearchOptions { limit: a.limit, kinds }, mut scratch, mut found)
     let done = std.perf.now_ns()
     let out = ""
+    if route.calc != .No && a.provider == "all" && calc_entry(route.text, route.calc == .Yes) is .Some(sum) { out.push("calc    ${sum.subtitle} ${sum.title}\n") }
     for i in 0..found.matches.len() {
         let m = found.matches[i]
         let e: view Entry = loaded.snapshot.entries[m.index]
@@ -201,44 +192,32 @@ priv fn kind_of_id(id: str) -> Option<ProviderKind> {
     if id.starts_with("desktop:") { return .Some(.Desktop) }
     if id.starts_with("t3:") { return .Some(.T3Thread) }
     if id.starts_with("niri:") { return .Some(.NiriWindow) }
+    if id.starts_with("clip:") { return .Some(.Clipboard) }
+    if id.starts_with("sys:") { return .Some(.System) }
     .None
-}
-
-/// Counts a use. Windows have no stable id, so they are left out.
-priv fn record_use(id: str, session: Session) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    if !blood_fff.is_stable_id(id) { return }
-    let .Some(path) = usage_path(session) else { return }
-    let now = unix_now()
-    try {
-        let usage = blood_fff.FrecencyStore.load(path)?
-        usage.record(id, now)?
-        usage.save(path, now)?
-    } catch {
-        std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("bloodwalker: use not recorded: $path: ${kind.message()}")
-        blood_fff.BadId { .. } => std.sys.Stdio.eprintln("bloodwalker: use not recorded")
-    }
 }
 
 priv fn run_exec(a: Args, session: Session) -> u8 needs { blood_ipc_sys.Ipc, blood_sys.Sqlite, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { BadUsage, LaunchError, std.sys.IoError } {
     if a.words.len() != 1 { fail BadUsage { why: "exec takes one id" } }
     let id: view str = a.words[0]
-    let .Some(kind) = kind_of_id(id) else { fail BadUsage { why: "an id starts with desktop:, t3: or niri:" } }
+    let .Some(kind) = kind_of_id(id) else { fail BadUsage { why: "an id starts with desktop:, t3:, niri:, clip: or sys:" } }
     let loaded = load_snapshot(session, kind.bit())
     warn_all(loaded.notes)
     let .Some(entry) = loaded.snapshot.find(id) else {
         std.sys.Stdio.eprintln("bloodwalker: no entry with id ${printable(id)}")
         return 1
     }
+    if entry.confirm.len() > 0 && !a.confirm && !a.dry_run { fail BadUsage { why: "${entry.confirm} cannot be undone: add --confirm" } }
     let action = prepare(entry, a.t3_bin, session)?
-    finish(action, id, entry.title, a.dry_run, session)?
+    finish(action, entry, a.dry_run, session)?
     0
 }
 
 /// Carries out what was chosen and counts the use, or only says what it would do.
-priv fn finish(action: Prepared, id: str, title: str, is_dry_run: bool, session: Session) needs { blood_ipc_sys.Ipc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { LaunchError, std.sys.IoError } {
+priv fn finish(action: Prepared, entry: Entry, is_dry_run: bool, session: Session) needs { blood_ipc_sys.Ipc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { LaunchError, std.sys.IoError } {
     if is_dry_run { std.sys.Stdio.write_out(action.describe())?; return }
-    std.sys.Stdio.write_out(action.carry_out(title, session)?)?
-    record_use(id, session)
+    std.sys.Stdio.write_out(action.carry_out(entry.title, session, { => false })?)?
+    if record_use(entry, session) is .Some(why) { std.sys.Stdio.eprintln("bloodwalker: ${printable(why)}") }
 }
 
 priv fn warn_all(notes: Vec<str>) needs { std.sys.Stdio } {
@@ -248,31 +227,52 @@ priv fn warn_all(notes: Vec<str>) needs { std.sys.Stdio } {
 priv fn run_gui(a: Args, session: Session) -> u8 needs { blood_ipc_sys.Ipc, blood_sys.Font, blood_sys.Sqlite, blood_sys.WlOs, blood_sys.Xkb, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { BadUsage, DisplayError, LaunchError, std.sys.IoError } {
     if a.words.len() != 0 { fail BadUsage { why: "gui takes only options; start with a query through --query" } }
     let notes: Vec<str> = []
-    let chosen = choose(a.query, a.t3_bin, session) { =>
-        let loaded = load_snapshot(session, std.u64.MAX)
+    let chosen = choose(a.query, a.still.mode, a.t3_bin, session) { =>
+        let loaded = load_snapshot(session, ALL_KINDS)
         notes = loaded.notes
         loaded.snapshot
     }?
     warn_all(notes)
-    if chosen is .Some(c) { finish(c.action, c.id, c.title, a.dry_run, session)? }
+    if chosen is .Some(c) { finish(c.action, c.entry, a.dry_run, session)? }
     0
 }
 
 priv fn run_render(a: Args, session: Session) -> u8 needs { blood_ipc_sys.Ipc, blood_sys.Font, blood_sys.Sqlite, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { BadUsage, DisplayError, std.sys.IoError } {
     if a.words.len() != 1 { fail BadUsage { why: "render-png takes the file to write" } }
     let path: view str = a.words[0]
-    let snapshot = if a.fixture { Snapshot.build(sample_entries(), blood_fff.FrecencyStore.new(), 0) } else {
-        let loaded = load_snapshot(session, std.u64.MAX)
+    let o = a.still
+    o.now = if a.fixture { SAMPLE_NOW } else { unix_now() }
+    let snapshot = if a.fixture { Snapshot.build(all_samples(), blood_fff.FrecencyStore.new(), SAMPLE_NOW) } else {
+        let loaded = load_snapshot(session, ALL_KINDS)
         warn_all(loaded.notes)
         loaded.snapshot
     }
     // Without icon directories the sample looks the same whatever is installed.
-    let still = render_still(move snapshot, a.query, a.still, if a.fixture { Session {} } else { session })?
+    let still = render_still(move snapshot, a.query, o, if a.fixture { Session {} } else { session })?
     let size = still.png.len()
     std.sys.Fs.write(path, still.png.into_vec())?
     let hash = ""
     std.text.push_hex_u64(mut hash, still.hash, 16)
     std.sys.Stdio.write_out("${printable(path)}: ${still.w}x${still.h} pixels, $size bytes, drawn in ${show_ms(still.cold_ns)} ms (again in ${show_ms(still.warm_ns)} ms), hash $hash\n")?
+    0
+}
+
+/// Keeps what comes in on the standard input, and has the daemon look at it.
+priv fn run_ingest(a: Args, session: Session) -> u8 needs { blood_ipc_sys.Ipc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { BadUsage, std.sys.IoError } {
+    if a.words.len() != 0 { fail BadUsage { why: "clip-ingest takes only --mime; the content comes in on its input" } }
+    // `wl-paste --watch` says so when a password manager marked it, or when there is nothing.
+    let state = std.sys.Env.var("CLIPBOARD_STATE") ?? "data"
+    if state != "data" { return 0 }
+    let .Some(dir) = clip_dir(session) else { fail BadUsage { why: "no home to keep the clipboard's history in" } }
+    let bytes = std.bytes.Bytes.new()
+    // One byte more than is kept tells what is too long from what just fits.
+    while bytes.len() <= MAX_CLIP_IMAGE && std.sys.Stdio.read_in_max(mut bytes, MAX_CLIP_IMAGE + 1 - bytes.len())? > 0 {}
+    let kept = ingest_clip(dir, a.mime, bytes, unix_now())?
+    if kept != .Added && kept != .Moved { std.sys.Stdio.eprintln("bloodwalker: not kept: ${kept.message()}"); return 0 }
+    // It may not be running. It reads the history when it starts.
+    if (try ask_daemon(session, "reload-clip")) is .Err(std.os.Errno { code }) && code != std.os.ENOENT && code != std.os.ECONNREFUSED {
+        std.sys.Stdio.eprintln("bloodwalker: kept, but bloodwalkerd did not answer: ${std.os.Errno { code }.message()}")
+    }
     0
 }
 
@@ -286,25 +286,53 @@ priv fn run(argv: Vec<str>) -> u8
     let rest = [argv[i].clone() for i in 1..argv.len()]
     if command == "help" || command == "--help" || command == "-h" { std.sys.Stdio.write_out(USAGE)?; return 0 }
     let a = parse_args(rest)?
-    let session = Session.from_env()
-    if a.niri_socket == "auto" {
-        session.niri_socket = discover_socket(session.runtime_dir) ?? ""
-    } else if a.niri_socket.len() > 0 {
-        session.niri_socket = a.niri_socket.clone()
-    }
+    let session = find_session(a)
     match command {
         "query" => run_query(a, session)?
         "exec" => run_exec(a, session)?
         "gui" => run_gui(a, session)?
         "render-png" => run_render(a, session)?
+        "clip-ingest" => run_ingest(a, session)?
         "bench" => { std.sys.Stdio.write_out(run_bench(a.items, a.iters))?; 0 }
         _ => fail BadUsage { why: "unknown command $command" }
     }
 }
 
+/// Keeps the launcher ready for `bloodwalker`, as `bloodwalkerd` and `bloodwalker-tool daemon`, and
+/// returns how to exit.
+pub fn serve(argv: Vec<str>) -> u8
+    needs { blood_ipc_sys.Ipc, blood_ipc_sys.Resident, blood_sys.Font, blood_sys.Sqlite, blood_sys.WlOs, blood_sys.Xkb, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        let a = parse_args(argv)?
+        if a.words.len() != 0 { fail BadUsage { why: "the daemon takes only options" } }
+        let signals = blood_ipc_sys.Signals.open() catch { e => fail DaemonError { why: "signals: ${e.message()}" } }
+        defer blood_ipc_sys.Signals.close(move signals)
+        run_daemon(find_session(a), a.t3_bin, signals)?
+        0
+    } catch {
+        BadUsage { why } => { std.sys.Stdio.eprintln("bloodwalkerd: ${printable(why)}"); 2 }
+        DaemonError { why } => { std.sys.Stdio.eprintln("bloodwalkerd: ${printable(why)}"); 1 }
+    }
+}
+
+/// The session we are in, with niri's socket where the arguments say.
+priv fn find_session(a: Args) -> Session needs { blood_ipc_sys.Ipc, std.sys.Env, std.sys.Fs } {
+    let session = Session.from_env()
+    if a.niri_socket == "auto" {
+        session.niri_socket = discover_socket(session.runtime_dir, "") ?? ""
+    } else if a.niri_socket.len() > 0 {
+        session.niri_socket = a.niri_socket.clone()
+    }
+    session
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, blood_ipc_sys.Ipc, blood_sys.Font, blood_sys.Sqlite, blood_sys.WlOs, blood_sys.Xkb } {
-        try { run(std.os.args())? } catch {
+        let argv = std.os.args()
+        if argv.len() > 0 && argv[0] == "daemon" {
+            return provide { blood_ipc_sys.Resident, std.tasks.PoolTasks } { serve([argv[i].clone() for i in 1..argv.len()]) }
+        }
+        try { run(argv)? } catch {
             BadUsage { why } => { std.sys.Stdio.eprintln("bloodwalker: ${printable(why)}\n$USAGE"); 2 }
             std.sys.IoError { kind: .BrokenPipe, .. } => 0
             std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("bloodwalker: $path: ${kind.message()}"); 1 }

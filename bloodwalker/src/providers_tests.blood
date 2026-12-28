@@ -662,23 +662,36 @@ test "a silent or absent niri is reported within its deadline" {
         let began = std.perf.now_ns()
         assert list_fault(path) == NiriError.Io { code: std.os.ETIMEDOUT }.message()
         assert std.perf.now_ns() - began < 1_000_000_000
-        assert discover_socket(t.path()) is .None
-        assert discover_socket("/nonexistent") is .None
+        assert discover_socket(t.path(), "") is .None
+        assert discover_socket("/nonexistent", "") is .None
     }
 }
 
 test "prefixes route a query to its provider" {
-    let all = ProviderKind.Desktop.bit() | ProviderKind.T3Thread.bit() | ProviderKind.NiriWindow.bit()
+    let all = ProviderKind.Desktop.bit() | ProviderKind.T3Thread.bit() | ProviderKind.NiriWindow.bit() | ProviderKind.System.bit()
+    let clips = ProviderKind.Clipboard.bit()
     let cases = [
         ("fire", all, "fire"), ("  fire fox", all, "fire fox"), ("$$ zen", ProviderKind.NiriWindow.bit(), "zen"),
         ("$$", ProviderKind.NiriWindow.bit(), ""), ("t:fix", ProviderKind.T3Thread.bit(), "fix"),
         ("t: 'a b", ProviderKind.T3Thread.bit(), "'a b"), ("@t fix", ProviderKind.T3Thread.bit(), "fix"),
         ("@t", ProviderKind.T3Thread.bit(), ""), ("@tom", all, "@tom"), ("", all, ""), ("T:x", all, "T:x"),
+        (": git", clips, "git"), (":", clips, ""), ("> reb", ProviderKind.System.bit(), "reb"), ("= 2+2", 0, "2+2"),
     ]
     for c in cases {
-        let r = route_query(c.0)
+        let r = route_query(c.0, .All)
         assert r.kinds == c.1 && r.text == c.2
     }
+    // A mode of its own reads no prefix, or a copied `$$HOME` could not be looked for.
+    for q in ["$$HOME", ":x", "> y", "t:z", "=1"] {
+        for m in [(Mode.Clipboard, clips), (Mode.Apps, ProviderKind.Desktop.bit()), (Mode.T3, ProviderKind.T3Thread.bit()), (Mode.Windows, ProviderKind.NiriWindow.bit())] {
+            let r = route_query(q, m.0)
+            assert r.kinds == m.1 && r.text == q && r.calc == .No
+        }
+    }
+    assert route_query("=1+1", .Calc).text == "1+1" && route_query("1+1", .Calc).calc == .Yes
+    assert route_query("a", .All).calc == .IfAny && route_query("=a", .All).calc == .Yes && route_query(":1+1", .All).calc == .No
+    for m in MODES { assert Mode.parse(m.1.name()) == Option.Some(m.1) }
+    assert Mode.parse("") is .None && Mode.parse("Clipboard") is .None
 }
 
 test "without an absolute home nothing is looked up in the current directory" {
@@ -701,12 +714,12 @@ test "without an absolute home nothing is looked up in the current directory" {
             let s = Session.with_home(home)
             assert s.home == "" && s.data_home == "" && s.runtime_dir == "" && s.niri_socket == ""
             assert std.text.join(s.data_dirs, " ") == "/abs /var/lib/flatpak/exports/share"
-            assert usage_path(s) is .None && t3_data_dir(s) == "" && discover_socket(s.runtime_dir) is .None
+            assert usage_path(s) is .None && t3_data_dir(s) == "" && discover_socket(s.runtime_dir, "") is .None
             // Even a session put together by hand with relative directories.
             for made in [s, Session { home: "relative/home", data_home: ".local/share", data_dirs: ["share", ""], path: "/bin" }] {
                 let notes: Vec<str> = []
                 assert load_usage(made, mut notes).len() == 0 && notes.len() == 0
-                record_use("desktop:evil.desktop", made)
+                record_use(sample_app("evil", "", ""), made)
                 assert std.sys.Fs.read_text(".local/share/bloodwalker/frecency.tsv")? == planted
                 let scan = scan_desktop(made)
                 assert scan.apps.len() == 0 && scan.problems.len() == 0
@@ -779,4 +792,21 @@ test "the benchmark reports every query without allocating" {
     let lines = report.lines()
     assert lines.len() == 17
     for i in 4u64..16 { assert lines[i].ends_with(" 0") }
+}
+
+test "a scan reads no more in all than its share, whatever is left of it" {
+    provide { Live } {
+        let t = std.r#test.TempDir.with_prefix("bw-share")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.join("applications")?
+        std.sys.Fs.make_dir_all(dir)?
+        // One file as large as one may be, under many names.
+        let head = "[Desktop Entry]\nType=Application\nName=Big\nExec=true\n#"
+        std.sys.write_text(t.join("big")?, "$head${"x".repeat(1000000 - head.len())}")?
+        for i in 0..80 { std.sys.Fs.symlink(t.join("big")?, "$dir/a$i.desktop")? }
+        let scan = scan_desktop(Session { data_home: t.path().clone(), path: "/bin" })
+        assert scan.apps.len() == 67 && scan.bytes <= MAX_SCAN_BYTES
+        assert scan.problems.len() == 1 && scan.problems[0].contains("too many files")
+        assert scan.dirs == [dir]
+    }
 }

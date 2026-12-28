@@ -1,4 +1,4 @@
-/* Sockets, stat and detached launches over libc. Every function returns 0 or a positive
+/* Sockets, files, daemon ownership and detached launches over libc. Every function returns 0 or a positive
  * errno, and hands results back through out-parameters. Paths arrive as (bytes, length)
  * and are copied, so nothing is kept after a call. */
 #define _GNU_SOURCE
@@ -11,6 +11,11 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
+#include <sys/file.h>
+#include <sys/inotify.h>
+#include <sys/mman.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -64,7 +69,7 @@ int32_t bw_poll(int32_t fd, int32_t events, int32_t timeout_ms, int32_t *revents
 /* Waits for any of `n` descriptors, each with its own events, or for ever with a negative timeout.
  * Every revents is 0 when the time runs out. A negative descriptor is passed over. */
 int32_t bw_poll_many(const int32_t *fds, size_t n, const int32_t *events, int32_t *revents, int32_t timeout_ms) {
-    enum { MOST = 16 };
+    enum { MOST = 32 };
     if (n > MOST) return EINVAL;
     struct pollfd p[MOST];
     for (size_t i = 0; i < n; i++) {
@@ -252,9 +257,10 @@ int32_t bw_check_executable(const uint8_t *path, size_t len) {
 
 /* `args` holds `argc` NUL-terminated strings one after another. An empty `cwd` inherits ours.
  * The child gets a new session, an empty signal mask, default handlers, /dev/null on 0..2 and
- * nothing above. posix_spawn reports a failed exec or chdir here, and never tries a shell. */
+ * nothing above; `input`, unless negative, takes the place of descriptor 0 and stays the caller's.
+ * posix_spawn reports a failed exec or chdir here, and never tries a shell. */
 int32_t bw_spawn_detached(const uint8_t *path, size_t path_len, const uint8_t *args, size_t args_len,
-                          int32_t argc, const uint8_t *cwd, size_t cwd_len, int32_t *out_pid) {
+                          int32_t argc, const uint8_t *cwd, size_t cwd_len, int32_t input, int32_t *out_pid) {
     *out_pid = -1;
     if (argc < 1 || args_len == 0 || args[args_len - 1] != 0) return EINVAL;
     int32_t err = 0;
@@ -283,7 +289,9 @@ int32_t bw_spawn_detached(const uint8_t *path, size_t path_len, const uint8_t *a
     if (!err) err = posix_spawnattr_setsigmask(&attr, &none);
     if (!err) err = posix_spawnattr_setsigdefault(&attr, &every);
     if (!err) err = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
-    if (!err) err = posix_spawn_file_actions_addopen(&act, 0, "/dev/null", O_RDONLY, 0);
+    /* dup2 also clears close-on-exec, even for the same number. */
+    if (!err && input >= 0) err = posix_spawn_file_actions_adddup2(&act, input, 0);
+    if (!err && input < 0) err = posix_spawn_file_actions_addopen(&act, 0, "/dev/null", O_RDONLY, 0);
     if (!err) err = posix_spawn_file_actions_addopen(&act, 1, "/dev/null", O_WRONLY, 0);
     if (!err) err = posix_spawn_file_actions_addopen(&act, 2, "/dev/null", O_WRONLY, 0);
     if (!err && dir) err = posix_spawn_file_actions_addchdir_np(&act, dir);
@@ -311,5 +319,203 @@ int32_t bw_reap(int32_t *pid, int32_t *status) {
     *pid = got > 0 ? got : 0;
     if (got < 0) return errno == ECHILD ? 0 : errno;
     if (got > 0) *status = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+    return 0;
+}
+
+/* A private file in memory holding `len` bytes, read from the start: a child's standard input that
+ * nobody has to feed. */
+int32_t bw_bytes_fd(const uint8_t *bytes, size_t len, int32_t *out_fd) {
+    *out_fd = -1;
+    int fd = memfd_create("bloodwalker-input", MFD_CLOEXEC);
+    if (fd < 0) return errno;
+    int32_t err = 0;
+    for (size_t at = 0; !err && at < len;) {
+        ssize_t n = write(fd, bytes + at, len - at);
+        if (n > 0) at += (size_t)n;
+        else if (n == 0) err = EIO;
+        else if (errno != EINTR) err = errno;
+    }
+    if (!err && lseek(fd, 0, SEEK_SET) != 0) err = errno;
+    if (err) { close(fd); return err; }
+    *out_fd = fd;
+    return 0;
+}
+
+/* The path of the running program, without a NUL. */
+int32_t bw_self_exe(uint8_t *buf, size_t cap, uint64_t *out_n) {
+    *out_n = 0;
+    ssize_t n = readlink("/proc/self/exe", (char *)buf, cap);
+    if (n < 0) return errno;
+    if ((size_t)n == cap) return ENAMETOOLONG;
+    *out_n = (uint64_t)n;
+    return 0;
+}
+
+/* 0 when `path` is an absolute directory of this user's that no one else may write to. */
+int32_t bw_check_runtime_dir(const uint8_t *path, size_t len) {
+    int32_t err = 0;
+    if (len == 0 || path[0] != '/') return EINVAL;
+    char *p = copy_path(path, len, &err);
+    if (!p) return err;
+    struct stat st;
+    if (stat(p, &st) != 0) err = errno;
+    else if (!S_ISDIR(st.st_mode)) err = ENOTDIR;
+    else if (st.st_uid != geteuid() || (st.st_mode & (S_IWGRP | S_IWOTH))) err = EPERM;
+    free(p);
+    return err;
+}
+
+/* Takes the lock file at `path`, made with mode 0600 when missing, for as long as *out_fd stays
+ * open. EWOULDBLOCK when another process has it. The file is never removed: a lock on a file that
+ * has lost its name would protect nothing. */
+int32_t bw_lock(const uint8_t *path, size_t len, int32_t *out_fd) {
+    int32_t err = 0;
+    *out_fd = -1;
+    char *p = copy_path(path, len, &err);
+    if (!p) return err;
+    int fd;
+    do fd = open(p, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600); while (fd < 0 && errno == EINTR);
+    if (fd < 0) err = errno;
+    free(p);
+    if (err) return err;
+    struct stat st;
+    if (fstat(fd, &st) != 0) err = errno;
+    else if (!S_ISREG(st.st_mode)) err = EINVAL;
+    else if (st.st_uid != geteuid()) err = EPERM;
+    while (!err && flock(fd, LOCK_EX | LOCK_NB) != 0) if (errno != EINTR) err = errno;
+    if (err) { close(fd); return err; }
+    *out_fd = fd;
+    return 0;
+}
+
+/* Clears the way for a socket at `path`, for whoever holds the lock. Only a socket of this user's
+ * that nobody answers is removed: ELOOP for a symbolic link, ENOTSOCK for anything else that is not
+ * a socket, EPERM for another user's and EADDRINUSE for one that is alive. */
+int32_t bw_clear_socket(const uint8_t *path, size_t len) {
+    struct sockaddr_un addr;
+    int32_t err = fill_addr(path, len, &addr);
+    if (err) return err;
+    struct stat st;
+    if (lstat(addr.sun_path, &st) != 0) return errno == ENOENT ? 0 : errno;
+    if (S_ISLNK(st.st_mode)) return ELOOP;
+    if (!S_ISSOCK(st.st_mode)) return ENOTSOCK;
+    if (st.st_uid != geteuid()) return EPERM;
+    int32_t fd = -1;
+    err = bw_connect(path, len, 100, &fd);
+    if (!err) close(fd);
+    if (err != ECONNREFUSED) return EADDRINUSE;
+    return unlink(addr.sun_path) == 0 || errno == ENOENT ? 0 : errno;
+}
+
+/* Which socket is at `path`, as device and inode. */
+int32_t bw_socket_id(const uint8_t *path, size_t len, int64_t *out) {
+    struct sockaddr_un addr;
+    int32_t err = fill_addr(path, len, &addr);
+    if (err) return err;
+    struct stat st;
+    if (lstat(addr.sun_path, &st) != 0) return errno;
+    if (!S_ISSOCK(st.st_mode)) return ENOTSOCK;
+    out[0] = (int64_t)st.st_dev;
+    out[1] = (int64_t)st.st_ino;
+    return 0;
+}
+
+/* Removes the socket at `path` if it is still the one `bw_socket_id` named. */
+int32_t bw_unlink_socket(const uint8_t *path, size_t len, int64_t dev, int64_t ino) {
+    int64_t now[2] = { 0, 0 };
+    int32_t err = bw_socket_id(path, len, now);
+    if (err) return err;
+    if (now[0] != dev || now[1] != ino) return ESTALE;
+    struct sockaddr_un addr;
+    err = fill_addr(path, len, &addr);
+    if (err) return err;
+    return unlink(addr.sun_path) == 0 ? 0 : errno;
+}
+
+/* 0 when the process that connected runs as this user. */
+int32_t bw_check_peer(int32_t fd) {
+    struct ucred who;
+    socklen_t n = sizeof who;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &who, &n) != 0) return errno;
+    return n == sizeof who && who.uid == geteuid() ? 0 : EPERM;
+}
+
+/* Holds back SIGTERM, SIGINT and SIGCHLD, to be read from *out_fd instead. Threads started later
+ * hold them back too, so this comes before any. */
+int32_t bw_signals(int32_t *out_fd) {
+    *out_fd = -1;
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGTERM);
+    sigaddset(&set, SIGINT);
+    sigaddset(&set, SIGCHLD);
+    int32_t err = pthread_sigmask(SIG_BLOCK, &set, NULL);
+    if (err) return err;
+    int fd = signalfd(-1, &set, SFD_NONBLOCK | SFD_CLOEXEC);
+    if (fd < 0) return errno;
+    *out_fd = fd;
+    return 0;
+}
+
+/* The next signal that has arrived, or 0. */
+int32_t bw_next_signal(int32_t fd, int32_t *out_signal) {
+    struct signalfd_siginfo info;
+    ssize_t n;
+    *out_signal = 0;
+    do n = read(fd, &info, sizeof info); while (n < 0 && errno == EINTR);
+    if (n < 0) return errno == EAGAIN ? 0 : errno;
+    if (n != (ssize_t)sizeof info) return EIO;
+    *out_signal = (int32_t)info.ssi_signo;
+    return 0;
+}
+
+int32_t bw_event(int32_t *out_fd) {
+    *out_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    return *out_fd < 0 ? errno : 0;
+}
+
+/* Makes the eventfd readable. EAGAIN means that it is, many times over. */
+int32_t bw_event_raise(int32_t fd) {
+    const uint64_t one = 1;
+    ssize_t n;
+    do n = write(fd, &one, sizeof one); while (n < 0 && errno == EINTR);
+    return n < 0 && errno != EAGAIN ? errno : 0;
+}
+
+int32_t bw_watch(int32_t *out_fd) {
+    *out_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    return *out_fd < 0 ? errno : 0;
+}
+
+/* Tells of files that appear, change, move or go in the directory `path`, and of its own end. */
+int32_t bw_watch_dir(int32_t fd, const uint8_t *path, size_t len, int32_t *out_id) {
+    int32_t err = 0;
+    *out_id = -1;
+    char *p = copy_path(path, len, &err);
+    if (!p) return err;
+    *out_id = inotify_add_watch(fd, p, IN_CREATE | IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE |
+                                           IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR);
+    if (*out_id < 0) err = errno;
+    free(p);
+    return err;
+}
+
+int32_t bw_unwatch(int32_t fd, int32_t id) { return inotify_rm_watch(fd, id) == 0 ? 0 : errno; }
+
+/* Memory of this process that is in RAM, in KiB. */
+int32_t bw_resident_kib(uint64_t *out) {
+    *out = 0;
+    int fd = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return errno;
+    char text[128];
+    ssize_t n;
+    do n = read(fd, text, sizeof text - 1); while (n < 0 && errno == EINTR);
+    int32_t err = n < 0 ? errno : 0;
+    close(fd);
+    if (err) return err;
+    text[n] = 0;
+    char *resident = strchr(text, ' ');
+    if (!resident) return EIO;
+    *out = strtoull(resident, NULL, 10) * ((uint64_t)sysconf(_SC_PAGESIZE) / 1024);
     return 0;
 }
