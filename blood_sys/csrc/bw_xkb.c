@@ -1,5 +1,6 @@
 /* Keyboard layouts and dead keys through libxkbcommon. Every function returns 0 or a positive
  * errno, and hands results back through out-parameters. */
+#define _POSIX_C_SOURCE 200809L
 #include <errno.h>
 #include <stdint.h>
 #include <stdlib.h>

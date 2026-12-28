@@ -77,10 +77,30 @@ pub fn Canvas.resize(mut c: Canvas, w: u32, h: u32) requires w <= MAX_SIDE && h 
     c.reset_clip()
 }
 
+/// Drops the pixel storage, for when nothing will be drawn for a while.
+pub fn Canvas.release(mut c: Canvas) {
+    c.w = 0
+    c.h = 0
+    c.px = []
+    c.clip = Rect { x0: 0, y0: 0, x1: 0, y1: 0 }
+}
+
 pub fn Canvas.bounds(c: Canvas) -> Rect { Rect.sized(0, 0, c.w.to_i32(), c.h.to_i32()) }
 
 /// Makes every pixel transparent, inside the clip or not.
 pub fn Canvas.clear(mut c: Canvas) { for p in mut c.px { p = 0 } }
+
+/// Makes every pixel inside `r` (clipped to the canvas) transparent.
+pub fn Canvas.clear_rect(mut c: Canvas, r: Rect) {
+    let at = r.intersect(c.bounds())
+    if at.is_empty() { return }
+    let w = c.w.to_u64()
+    for y in at.y0..at.y1 {
+        let row = y.to_u64() * w
+        let cells: [u32] = c.px.slice_mut(row + at.x0.to_u64(), row + at.x1.to_u64())
+        for p in mut cells { p = 0 }
+    }
+}
 
 /// Draws only inside `r` from here on, and returns the clip to put back with `restore_clip`.
 pub fn Canvas.clip_to(mut c: Canvas, r: Rect) -> Rect {
@@ -99,11 +119,19 @@ pub fn Canvas.at(c: Canvas, x: i32, y: i32) -> u32 {
 
 /// Blends an unbroken run of one row. The run must be inside the clip.
 @inline
+@overflow(wrap)
 fn Canvas.span(mut c: Canvas, y: i32, x0: i32, x1: i32, ink: u32) {
     if x1 <= x0 { return }
+    let a = ink >> 24
+    if a == 0 { return }
     let row = y.to_u64() * c.w.to_u64()
     let cells: [u32] = c.px.slice_mut(row + x0.to_u64(), row + x1.to_u64())
-    if ink >> 24 == 255 { for p in mut cells { p = ink } } else { for p in mut cells { p = blend(p, ink) } }
+    if a == 255 {
+        for p in mut cells { p = ink }
+    } else {
+        let inv = 255 - a
+        for p in mut cells { p = ink + scale_pixel(p, inv) }
+    }
 }
 
 pub fn Canvas.fill_rect(mut c: Canvas, r: Rect, color: Color) {
@@ -124,16 +152,6 @@ pub fn Rect.rounded(r: Rect, radius: f32) -> Rounded {
     Rounded { x: r.x0.to_f32(), y: r.y0.to_f32(), w, h, r: std.f32.max(std.f32.min(radius, std.f32.min(w, h) / 2.0), 0.0) }
 }
 
-/// How far `(px, py)` is outside the shape; negative inside.
-@inline
-priv fn Rounded.distance(s: Rounded, px: f32, py: f32) -> f32 {
-    let qx = std.f32.abs(px - (s.x + s.w / 2.0)) - s.w / 2.0 + s.r
-    let qy = std.f32.abs(py - (s.y + s.h / 2.0)) - s.h / 2.0 + s.r
-    let ox = std.f32.max(qx, 0.0)
-    let oy = std.f32.max(qy, 0.0)
-    std.f32.sqrt(ox * ox + oy * oy) + std.f32.min(std.f32.max(qx, qy), 0.0) - s.r
-}
-
 /// The share of a pixel, of 255, that a shape `distance` away covers.
 @inline
 priv fn coverage(distance: f32) -> u32 { (std.f32.clamp(0.5 - distance, 0.0, 1.0) * 255.0 + 0.5).to_u32() }
@@ -142,23 +160,82 @@ priv fn pixel_box(x0: f32, y0: f32, x1: f32, y1: f32) -> Rect {
     Rect { x0: std.f32.floor(x0).to_i32_sat(), y0: std.f32.floor(y0).to_i32_sat(), x1: std.f32.ceil(x1).to_i32_sat(), y1: std.f32.ceil(y1).to_i32_sat() }
 }
 
-/// Blends `color` where `distance` says that a shape is, within `area`.
-fn Canvas.shade(mut c: Canvas, area: Rect, color: Color, distance: (f32, f32) -> f32) {
+/// Specialized closure-free SDF fill for the corner/edge boxes of a `Rounded` shape.
+@overflow(wrap)
+fn Canvas.shade_rounded_fill(mut c: Canvas, area: Rect, s: Rounded, color: Color) {
     let at = area.intersect(c.clip)
     if at.is_empty() { return }
     let ink = color.premultiplied()
+    let opaque = (ink >> 24) == 255
+    let cx = s.x + s.w / 2.0
+    let cy = s.y + s.h / 2.0
+    let hx = s.w / 2.0 - s.r
+    let hy = s.h / 2.0 - s.r
+    let r = s.r
+    let cw = c.w.to_u64()
     for y in at.y0..at.y1 {
-        let row = y.to_u64() * c.w.to_u64()
-        for x in at.x0..at.x1 {
-            let a = coverage(distance(x.to_f32() + 0.5, y.to_f32() + 0.5))
+        let qy = std.f32.abs(y.to_f32() + 0.5 - cy) - hy
+        let oy = std.f32.max(qy, 0.0)
+        let oy2 = oy * oy
+        let row = y.to_u64() * cw
+        let dst: [u32] = c.px.slice_mut(row + at.x0.to_u64(), row + at.x1.to_u64())
+        let n = dst.len()
+        for i in 0..n {
+            let qx = std.f32.abs((at.x0 + i.to_i32()).to_f32() + 0.5 - cx) - hx
+            let ox = std.f32.max(qx, 0.0)
+            let d = std.f32.sqrt(ox * ox + oy2) + std.f32.min(std.f32.max(qx, qy), 0.0) - r
+            let a = coverage(d)
             if a == 0 { continue }
-            let i = row + x.to_u64()
-            c.px[i] = blend(c.px[i], scale_pixel(ink, a))
+            if a == 255 {
+                dst[i] = if opaque { ink } else { blend(dst[i], ink) }
+            } else if opaque {
+                dst[i] = scale_pixel(ink, a) + scale_pixel(dst[i], 255 - a)
+            } else {
+                dst[i] = blend(dst[i], scale_pixel(ink, a))
+            }
         }
     }
 }
 
-/// Fills a rounded rectangle. Only the rows and columns its corners touch are measured.
+/// Specialized closure-free SDF stroke for the corner/edge boxes of a `Rounded` shape.
+@overflow(wrap)
+fn Canvas.shade_rounded_stroke(mut c: Canvas, area: Rect, s: Rounded, half: f32, color: Color) {
+    let at = area.intersect(c.clip)
+    if at.is_empty() { return }
+    let ink = color.premultiplied()
+    let opaque = (ink >> 24) == 255
+    let cx = s.x + s.w / 2.0
+    let cy = s.y + s.h / 2.0
+    let hx = s.w / 2.0 - s.r
+    let hy = s.h / 2.0 - s.r
+    let r = s.r
+    let cw = c.w.to_u64()
+    for y in at.y0..at.y1 {
+        let qy = std.f32.abs(y.to_f32() + 0.5 - cy) - hy
+        let oy = std.f32.max(qy, 0.0)
+        let oy2 = oy * oy
+        let row = y.to_u64() * cw
+        let dst: [u32] = c.px.slice_mut(row + at.x0.to_u64(), row + at.x1.to_u64())
+        let n = dst.len()
+        for i in 0..n {
+            let qx = std.f32.abs((at.x0 + i.to_i32()).to_f32() + 0.5 - cx) - hx
+            let ox = std.f32.max(qx, 0.0)
+            let base = std.f32.sqrt(ox * ox + oy2) + std.f32.min(std.f32.max(qx, qy), 0.0) - r
+            let a = coverage(std.f32.abs(base + half) - half)
+            if a == 0 { continue }
+            if a == 255 {
+                dst[i] = if opaque { ink } else { blend(dst[i], ink) }
+            } else if opaque {
+                dst[i] = scale_pixel(ink, a) + scale_pixel(dst[i], 255 - a)
+            } else {
+                dst[i] = blend(dst[i], scale_pixel(ink, a))
+            }
+        }
+    }
+}
+
+/// Fills a rounded rectangle. Flat interior and straight side strips use fast fills; only the four
+/// corner boxes (and any sub-pixel fractional outer edge) evaluate the SDF.
 pub fn Canvas.fill_rounded(mut c: Canvas, s: Rounded, color: Color) {
     let all = pixel_box(s.x, s.y, s.x + s.w, s.y + s.h)
     let core = Rect {
@@ -166,14 +243,29 @@ pub fn Canvas.fill_rounded(mut c: Canvas, s: Rounded, color: Color) {
         x1: std.f32.floor(s.x + s.w - s.r).to_i32_sat(), y1: std.f32.floor(s.y + s.h).to_i32_sat()
     }
     if core.is_empty() {
-        c.shade(all, color, { (x: f32, y: f32) -> f32 => s.distance(x, y) })
+        c.shade_rounded_fill(all, s, color)
         return
     }
     c.fill_rect(core, color)
-    for part in [
-        Rect { x1: core.x0, ..all }, Rect { x0: core.x1, ..all }
-        Rect { x0: core.x0, x1: core.x1, y0: all.y0, y1: core.y0 }, Rect { x0: core.x0, x1: core.x1, y0: core.y1, y1: all.y1 }
-    ] { c.shade(part, color, { (x: f32, y: f32) -> f32 => s.distance(x, y) }) }
+    if all.y0 < core.y0 { c.shade_rounded_fill(Rect { x0: core.x0, x1: core.x1, y0: all.y0, y1: core.y0 }, s, color) }
+    if core.y1 < all.y1 { c.shade_rounded_fill(Rect { x0: core.x0, x1: core.x1, y0: core.y1, y1: all.y1 }, s, color) }
+    let mid_y0 = std.f32.ceil(s.y + s.r).to_i32_sat()
+    let mid_y1 = std.f32.floor(s.y + s.h - s.r).to_i32_sat()
+    if mid_y1 > mid_y0 {
+        let mid_x0 = std.f32.ceil(s.x).to_i32_sat()
+        let mid_x1 = std.f32.floor(s.x + s.w).to_i32_sat()
+        if mid_x0 < core.x0 { c.fill_rect(Rect { x0: mid_x0, y0: mid_y0, x1: core.x0, y1: mid_y1 }, color) }
+        if core.x1 < mid_x1 { c.fill_rect(Rect { x0: core.x1, y0: mid_y0, x1: mid_x1, y1: mid_y1 }, color) }
+        if all.x0 < mid_x0 { c.shade_rounded_fill(Rect { x0: all.x0, y0: mid_y0, x1: mid_x0, y1: mid_y1 }, s, color) }
+        if mid_x1 < all.x1 { c.shade_rounded_fill(Rect { x0: mid_x1, y0: mid_y0, x1: all.x1, y1: mid_y1 }, s, color) }
+        c.shade_rounded_fill(Rect { x0: all.x0, y0: all.y0, x1: core.x0, y1: mid_y0 }, s, color)
+        c.shade_rounded_fill(Rect { x0: all.x0, y0: mid_y1, x1: core.x0, y1: all.y1 }, s, color)
+        c.shade_rounded_fill(Rect { x0: core.x1, y0: all.y0, x1: all.x1, y1: mid_y0 }, s, color)
+        c.shade_rounded_fill(Rect { x0: core.x1, y0: mid_y1, x1: all.x1, y1: all.y1 }, s, color)
+    } else {
+        c.shade_rounded_fill(Rect { x1: core.x0, ..all }, s, color)
+        c.shade_rounded_fill(Rect { x0: core.x1, ..all }, s, color)
+    }
 }
 
 /// Draws a line of width `thick` just inside the edge of a rounded rectangle.
@@ -183,67 +275,206 @@ pub fn Canvas.stroke_rounded(mut c: Canvas, s: Rounded, thick: f32, color: Color
     let ring = std.f32.ceil(std.f32.max(s.r, thick)).to_i32_sat() + 1
     let near = std.num.min(ring, std.num.max((all.h() + 1) / 2, 0))
     let side = std.num.min(ring, std.num.max((all.w() + 1) / 2, 0))
+    let whole = s.x == std.f32.floor(s.x) && s.y == std.f32.floor(s.y) && s.w == std.f32.floor(s.w) && s.h == std.f32.floor(s.h) && thick >= 1.0 && thick == std.f32.floor(thick)
+    if whole && all.x0 + side < all.x1 - side && all.y0 + near < all.y1 - near {
+        let t = thick.to_i32_sat()
+        let cx0 = all.x0 + side
+        let cx1 = all.x1 - side
+        let cy0 = all.y0 + near
+        let cy1 = all.y1 - near
+        c.fill_rect(Rect { x0: cx0, y0: all.y0, x1: cx1, y1: all.y0 + t }, color)
+        c.fill_rect(Rect { x0: cx0, y0: all.y1 - t, x1: cx1, y1: all.y1 }, color)
+        c.fill_rect(Rect { x0: all.x0, y0: cy0, x1: all.x0 + t, y1: cy1 }, color)
+        c.fill_rect(Rect { x0: all.x1 - t, y0: cy0, x1: all.x1, y1: cy1 }, color)
+        c.shade_rounded_stroke(Rect { x0: all.x0, y0: all.y0, x1: cx0, y1: cy0 }, s, half, color)
+        c.shade_rounded_stroke(Rect { x0: cx1, y0: all.y0, x1: all.x1, y1: cy0 }, s, half, color)
+        c.shade_rounded_stroke(Rect { x0: all.x0, y0: cy1, x1: cx0, y1: all.y1 }, s, half, color)
+        c.shade_rounded_stroke(Rect { x0: cx1, y0: cy1, x1: all.x1, y1: all.y1 }, s, half, color)
+        return
+    }
     let middle = Rect { x0: all.x0, x1: all.x1, y0: all.y0 + near, y1: all.y1 - near }
-    for part in [
-        Rect { y1: all.y0 + near, ..all }, Rect { y0: std.num.max(all.y1 - near, all.y0 + near), ..all }
-        Rect { x1: all.x0 + side, ..middle }, Rect { x0: std.num.max(all.x1 - side, all.x0 + side), ..middle }
-    ] { c.shade(part, color, { (x: f32, y: f32) -> f32 => std.f32.abs(s.distance(x, y) + half) - half }) }
+    c.shade_rounded_stroke(Rect { y1: all.y0 + near, ..all }, s, half, color)
+    c.shade_rounded_stroke(Rect { y0: std.num.max(all.y1 - near, all.y0 + near), ..all }, s, half, color)
+    c.shade_rounded_stroke(Rect { x1: all.x0 + side, ..middle }, s, half, color)
+    c.shade_rounded_stroke(Rect { x0: std.num.max(all.x1 - side, all.x0 + side), ..middle }, s, half, color)
 }
 
+@overflow(wrap)
 pub fn Canvas.fill_circle(mut c: Canvas, x: f32, y: f32, r: f32, color: Color) {
-    c.shade(pixel_box(x - r - 1.0, y - r - 1.0, x + r + 1.0, y + r + 1.0), color, { (px: f32, py: f32) -> f32 => length(px - x, py - y) - r })
+    let at = pixel_box(x - r - 1.0, y - r - 1.0, x + r + 1.0, y + r + 1.0).intersect(c.clip)
+    if at.is_empty() { return }
+    let ink = color.premultiplied()
+    let opaque = (ink >> 24) == 255
+    let cw = c.w.to_u64()
+    for py in at.y0..at.y1 {
+        let dy = py.to_f32() + 0.5 - y
+        let dy2 = dy * dy
+        let row = py.to_u64() * cw
+        let dst: [u32] = c.px.slice_mut(row + at.x0.to_u64(), row + at.x1.to_u64())
+        let n = dst.len()
+        for i in 0..n {
+            let dx = (at.x0 + i.to_i32()).to_f32() + 0.5 - x
+            let a = coverage(std.f32.sqrt(dx * dx + dy2) - r)
+            if a == 0 { continue }
+            if a == 255 {
+                dst[i] = if opaque { ink } else { blend(dst[i], ink) }
+            } else if opaque {
+                dst[i] = scale_pixel(ink, a) + scale_pixel(dst[i], 255 - a)
+            } else {
+                dst[i] = blend(dst[i], scale_pixel(ink, a))
+            }
+        }
+    }
 }
 
 /// A ring whose line, `thick` wide, runs along radius `r`.
+@overflow(wrap)
 pub fn Canvas.stroke_circle(mut c: Canvas, x: f32, y: f32, r: f32, thick: f32, color: Color) {
-    let out = r + thick / 2.0 + 1.0
-    c.shade(pixel_box(x - out, y - out, x + out, y + out), color, { (px: f32, py: f32) -> f32 => std.f32.abs(length(px - x, py - y) - r) - thick / 2.0 })
+    let half = thick / 2.0
+    let out = r + half + 1.0
+    let at = pixel_box(x - out, y - out, x + out, y + out).intersect(c.clip)
+    if at.is_empty() { return }
+    let ink = color.premultiplied()
+    let opaque = (ink >> 24) == 255
+    let cw = c.w.to_u64()
+    for py in at.y0..at.y1 {
+        let dy = py.to_f32() + 0.5 - y
+        let dy2 = dy * dy
+        let row = py.to_u64() * cw
+        let dst: [u32] = c.px.slice_mut(row + at.x0.to_u64(), row + at.x1.to_u64())
+        let n = dst.len()
+        for i in 0..n {
+            let dx = (at.x0 + i.to_i32()).to_f32() + 0.5 - x
+            let a = coverage(std.f32.abs(std.f32.sqrt(dx * dx + dy2) - r) - half)
+            if a == 0 { continue }
+            if a == 255 {
+                dst[i] = if opaque { ink } else { blend(dst[i], ink) }
+            } else if opaque {
+                dst[i] = scale_pixel(ink, a) + scale_pixel(dst[i], 255 - a)
+            } else {
+                dst[i] = blend(dst[i], scale_pixel(ink, a))
+            }
+        }
+    }
 }
 
 /// A line with round ends.
+@overflow(wrap)
 pub fn Canvas.line(mut c: Canvas, x0: f32, y0: f32, x1: f32, y1: f32, thick: f32, color: Color) {
     let half = thick / 2.0
-    let area = pixel_box(std.f32.min(x0, x1) - half - 1.0, std.f32.min(y0, y1) - half - 1.0, std.f32.max(x0, x1) + half + 1.0, std.f32.max(y0, y1) + half + 1.0)
+    let at = pixel_box(std.f32.min(x0, x1) - half - 1.0, std.f32.min(y0, y1) - half - 1.0, std.f32.max(x0, x1) + half + 1.0, std.f32.max(y0, y1) + half + 1.0).intersect(c.clip)
+    if at.is_empty() { return }
+    let ink = color.premultiplied()
+    let opaque = (ink >> 24) == 255
     let dx = x1 - x0
     let dy = y1 - y0
     let long = std.f32.max(dx * dx + dy * dy, 0.000001)
-    c.shade(area, color, { (px: f32, py: f32) -> f32 =>
-        let t = std.f32.clamp(((px - x0) * dx + (py - y0) * dy) / long, 0.0, 1.0)
-        length(px - x0 - t * dx, py - y0 - t * dy) - half
-    })
+    let cw = c.w.to_u64()
+    for py in at.y0..at.y1 {
+        let ry = py.to_f32() + 0.5 - y0
+        let ry_dy = ry * dy
+        let row = py.to_u64() * cw
+        let dst: [u32] = c.px.slice_mut(row + at.x0.to_u64(), row + at.x1.to_u64())
+        let n = dst.len()
+        for i in 0..n {
+            let rx = (at.x0 + i.to_i32()).to_f32() + 0.5 - x0
+            let t = std.f32.clamp((rx * dx + ry_dy) / long, 0.0, 1.0)
+            let ex = rx - t * dx
+            let ey = ry - t * dy
+            let a = coverage(std.f32.sqrt(ex * ex + ey * ey) - half)
+            if a == 0 { continue }
+            if a == 255 {
+                dst[i] = if opaque { ink } else { blend(dst[i], ink) }
+            } else if opaque {
+                dst[i] = scale_pixel(ink, a) + scale_pixel(dst[i], 255 - a)
+            } else {
+                dst[i] = blend(dst[i], scale_pixel(ink, a))
+            }
+        }
+    }
 }
 
 @inline
-priv fn length(x: f32, y: f32) -> f32 { std.f32.sqrt(x * x + y * y) }
+@overflow(wrap)
+priv fn blend_mask_row_opaque(mut dst: [u32], src: [u8], ink: u32) requires dst.len() == src.len() {
+    let n = src.len()
+    for i in 0..n {
+        let a = src[i].to_u32()
+        if a == 0 { continue }
+        if a == 255 {
+            dst[i] = ink
+        } else {
+            dst[i] = scale_pixel(ink, a) + scale_pixel(dst[i], 255 - a)
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn blend_mask_row_alpha(mut dst: [u32], src: [u8], ink: u32) requires dst.len() == src.len() {
+    let n = src.len()
+    for i in 0..n {
+        let a = src[i].to_u32()
+        if a == 0 { continue }
+        dst[i] = blend(dst[i], if a == 255 { ink } else { scale_pixel(ink, a) })
+    }
+}
 
 /// Blends `color` through `alpha`, `w * h` bytes of coverage with their corner at `(x, y)`.
+@overflow(wrap)
 pub fn Canvas.draw_mask(mut c: Canvas, x: i32, y: i32, w: u32, h: u32, alpha: [u8], color: Color) requires alpha.len() >= w.to_u64() * h.to_u64() {
     let at = Rect.sized(x, y, w.to_i32(), h.to_i32()).intersect(c.clip)
     if at.is_empty() { return }
     let ink = color.premultiplied()
+    let opaque = (ink >> 24) == 255
+    let sw = w.to_u64()
+    let cw = c.w.to_u64()
+    let dx0 = at.x0.to_u64()
+    let dx1 = at.x1.to_u64()
+    let sx0 = (at.x0 - x).to_u64()
+    let sx1 = (at.x1 - x).to_u64()
     for py in at.y0..at.y1 {
-        let from = (py - y).to_u64() * w.to_u64()
-        let row = py.to_u64() * c.w.to_u64()
-        for px in at.x0..at.x1 {
-            let a = alpha[from + (px - x).to_u64()].to_u32()
-            if a == 0 { continue }
-            let i = row + px.to_u64()
-            c.px[i] = blend(c.px[i], if a == 255 { ink } else { scale_pixel(ink, a) })
+        let from = (py - y).to_u64() * sw
+        let row = py.to_u64() * cw
+        let dst: [u32] = c.px.slice_mut(row + dx0, row + dx1)
+        let src: [u8] = alpha[from + sx0..from + sx1]
+        if opaque { blend_mask_row_opaque(mut dst, src, ink) } else { blend_mask_row_alpha(mut dst, src, ink) }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn blend_image_row(mut dst: [u32], src: [u32]) requires dst.len() == src.len() {
+    let n = src.len()
+    for i in 0..n {
+        let over = src[i]
+        if over == 0 { continue }
+        let a = over >> 24
+        if a == 255 {
+            dst[i] = over
+        } else {
+            dst[i] = over + scale_pixel(dst[i], 255 - a)
         }
     }
 }
 
 /// Blends a premultiplied picture with its corner at `(x, y)`.
+@overflow(wrap)
 pub fn Canvas.draw_image(mut c: Canvas, x: i32, y: i32, w: u32, h: u32, px: [u32]) requires px.len() >= w.to_u64() * h.to_u64() {
     let at = Rect.sized(x, y, w.to_i32(), h.to_i32()).intersect(c.clip)
     if at.is_empty() { return }
+    let sw = w.to_u64()
+    let cw = c.w.to_u64()
+    let dx0 = at.x0.to_u64()
+    let dx1 = at.x1.to_u64()
+    let sx0 = (at.x0 - x).to_u64()
+    let sx1 = (at.x1 - x).to_u64()
     for py in at.y0..at.y1 {
-        let from = (py - y).to_u64() * w.to_u64()
-        let row = py.to_u64() * c.w.to_u64()
-        for ax in at.x0..at.x1 {
-            let i = row + ax.to_u64()
-            c.px[i] = blend(c.px[i], px[from + (ax - x).to_u64()])
-        }
+        let from = (py - y).to_u64() * sw
+        let row = py.to_u64() * cw
+        let dst: [u32] = c.px.slice_mut(row + dx0, row + dx1)
+        let src: [u32] = px[from + sx0..from + sx1]
+        blend_image_row(mut dst, src)
     }
 }
 

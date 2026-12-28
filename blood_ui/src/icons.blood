@@ -159,6 +159,14 @@ const MAX_ICON_FILE: u64 = 2097152
 /// The sizes hicolor themes keep pictures in, up to the largest one read.
 const THEME_SIZES: [u32; 11] = [16, 22, 24, 32, 48, 64, 72, 96, 128, 192, 256]
 
+struct IconCandidate {
+    /// Lower is higher priority: 0..themes.len() for themes, themes.len().. for loose pixmap dirs.
+    rank: u32
+    /// Icon size in hicolor/<size>x<size>/apps, or 0 for a theme-root or loose pixmap file.
+    size: u32
+    path: str
+}
+
 /// Pictures of applications by name and size. It keeps up to 256, and also remembers which names
 /// lead nowhere.
 pub struct IconCache {
@@ -167,6 +175,10 @@ pub struct IconCache {
     /// Directories that hold pictures themselves, such as `/usr/share/pixmaps`.
     priv loose: Vec<str>
     priv known: Map<str, Option<Image>>
+    /// One-time directory listing of `.png` files under `themes` and `loose`, so missing names
+    /// cost zero syscalls on keystrokes.
+    priv indexed: bool
+    priv index: Map<str, Vec<IconCandidate>>
 }
 
 /// Looks under the `icons` and `pixmaps` of each data directory, best first.
@@ -176,13 +188,54 @@ pub fn IconCache.new(data_dirs: Vec<str>) -> IconCache {
         themes: [std.path.join(d, "icons") for d in absolute]
         loose: [std.path.join(d, "pixmaps") for d in absolute]
         known: Map.new()
+        indexed: false
+        index: Map.new()
     }
 }
 
 /// Forgets which names lead nowhere, for when more may have been installed.
-pub fn IconCache.forget_missing(mut c: IconCache) { c.known.retain({ _, image => image is .Some(_) }) }
+pub fn IconCache.forget_missing(mut c: IconCache) {
+    c.known.retain({ _, image => image is .Some(_) })
+    c.indexed = false
+    c.index.clear()
+}
 
 pub fn IconCache.len(c: IconCache) -> u64 { c.known.len() }
+
+/// Scans icon directories ahead of time so the first keystroke never blocks on directory reads.
+pub fn IconCache.warm_index(mut c: IconCache) needs { std.sys.Fs } { c.ensure_indexed() }
+
+fn IconCache.scan_dir(mut c: IconCache, dir: str, rank: u32, size: u32) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => { return } }
+    for e in entries {
+        if !e.name.ends_with(".png") { continue }
+        let full = "$dir/${e.name}"
+        let cand = IconCandidate { rank, size, path: full }
+        if c.index.remove(e.name) is .Some(list) {
+            list.push(cand)
+            c.index.insert(e.name.clone(), list)
+        } else {
+            c.index.insert(e.name.clone(), [cand])
+        }
+    }
+}
+
+fn IconCache.ensure_indexed(mut c: IconCache) needs { std.sys.Fs } {
+    if c.indexed { return }
+    c.indexed = true
+    let rank: u32 = 0
+    for theme in c.themes {
+        for s in THEME_SIZES {
+            c.scan_dir("$theme/hicolor/${s}x$s/apps", rank, s)
+        }
+        c.scan_dir(theme, rank, 0)
+        rank += 1
+    }
+    for dir in c.loose {
+        c.scan_dir(dir, rank, 0)
+        rank += 1
+    }
+}
 
 /// The picture `name` stands for, fitted into `side` pixels: a path to a PNG, or a name to look
 /// up. `.None` when there is none that can be read.
@@ -197,25 +250,32 @@ pub fn IconCache.get(mut c: IconCache, name: str, side: u32) -> Option<view Imag
     if slot is .Some(image) { .Some(image) } else { .None }
 }
 
-fn IconCache.load(c: IconCache, name: str, side: u32) -> Option<Image> needs { std.sys.Fs } {
+/// Priority of a candidate within its `rank` for target `side`: smaller is better.
+/// Matches the exact lookup order: `s >= side` ascending, then `s < side` descending, then `size == 0`.
+priv fn size_order(cand_size: u32, side: u32) -> u32 {
+    if cand_size == 0 { return 20000 }
+    if cand_size >= side { cand_size } else { 10000 - cand_size }
+}
+
+fn IconCache.load(mut c: IconCache, name: str, side: u32) -> Option<Image> needs { std.sys.Fs } {
     if name.len() == 0 || name.len() > 4096 { return .None }
     if name.starts_with("/") { return read_icon(name, side) }
     // A name is one file, never a way to another directory.
     if name.contains("/") || name.starts_with(".") { return .None }
+    c.ensure_indexed()
     let file = if name.ends_with(".png") { name.clone() } else { "$name.png" }
-    // From the first size that is large enough upwards, then the smaller ones, largest first.
-    let sizes = [s for s in THEME_SIZES if s >= side]
-    for i in 0..THEME_SIZES.len() { let s = THEME_SIZES[THEME_SIZES.len() - 1 - i]; if s < side { sizes.push(s) } }
-    for theme in c.themes {
-        for s in sizes {
-            let found = read_icon("$theme/hicolor/${s}x$s/apps/$file", side)
-            if found is .Some(_) { return found }
-        }
-        let found = read_icon("$theme/$file", side)
-        if found is .Some(_) { return found }
+    let .Some(cands) = c.index.get_view(file) else { return .None }
+    // Usually 1-3 candidates; sort a small local list of indices by (rank, size_order).
+    let order: Vec<(u32, u32, u64)> = []
+    for i in 0..cands.len() {
+        let cand: view IconCandidate = cands[i]
+        order.push((cand.rank, size_order(cand.size, side), i))
     }
-    for dir in c.loose {
-        let found = read_icon("$dir/$file", side)
+    order.sort_by { a, b =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) }
+    }
+    for item in order {
+        let found = read_icon(cands[item.2].path, side)
         if found is .Some(_) { return found }
     }
     .None

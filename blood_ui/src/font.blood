@@ -7,23 +7,30 @@ pub struct Span { pub start: u32, pub end: u32 }
 const MAX_GLYPHS: u64 = 2048
 /// All glyph pixels kept at once.
 const MAX_ATLAS_BYTES: u64 = 4194304
+const INITIAL_GLYPH_BYTES: u64 = 4096
 const MAX_GLYPH_BYTES: u64 = 262144
 
 @derive(Copy)
 struct Glyph { m: blood_sys.GlyphMetrics, at: u64 }
+
+@derive(Copy)
+struct PlacedGlyph { g: Glyph, marked: bool }
 
 /// The user's fonts, and the glyphs drawn so far. When either limit is reached the glyphs are
 /// forgotten and drawn again as needed. Give it back with `close`.
 pub linear struct Fonts {
     priv set: blood_sys.FontSet
     priv glyphs: Map<u64, Glyph>
+    priv lines: Map<u64, blood_sys.LineMetrics>
     priv atlas: Vec<u8>
     /// Where a glyph is drawn before it is known how large it is.
     priv desk: Vec<u8>
+    /// Reusable buffer for single-pass text measurement and drawing.
+    priv run: Vec<PlacedGlyph>
 }
 
 pub fn Fonts.open() -> Fonts needs { blood_sys.Font } fails { blood_sys.FontError } {
-    Fonts { set: blood_sys.FontSet.open()?, glyphs: Map.new(), atlas: [], desk: Vec.filled(MAX_GLYPH_BYTES, 0) }
+    Fonts { set: blood_sys.FontSet.open()?, glyphs: Map.new(), lines: Map.new(), atlas: [], desk: Vec.filled(INITIAL_GLYPH_BYTES, 0), run: [] }
 }
 
 pub fn Fonts.close(move f: Fonts) needs { blood_sys.Font } {
@@ -40,10 +47,15 @@ pub struct TextStyle { pub face: blood_sys.FontStyle, pub size: i32 }
 
 /// The space of a line of `style` around its baseline.
 pub fn Fonts.line(mut f: Fonts, style: TextStyle) -> blood_sys.LineMetrics needs { blood_sys.Font } {
-    f.set.line(style.face, style.size) catch {
+    let key = (style.size.to_u64() << 2) | face_number(style.face)
+    if f.lines.lookup(key) is .Some(m) { return m }
+    let m = f.set.line(style.face, style.size) catch {
         // Only a size no font has gets here.
         blood_sys.FontError { .. } => blood_sys.LineMetrics { ascent: style.size, descent: 0, cap_height: style.size / 2 }
     }
+    if f.lines.len() >= 128 { f.lines.clear() }
+    f.lines.insert(key, m)
+    m
 }
 
 priv fn face_number(face: blood_sys.FontStyle) -> u64 { match face { .Regular => 0, .Bold => 1, .Mono => 2 } }
@@ -69,10 +81,27 @@ fn Fonts.glyph(mut f: Fonts, style: TextStyle, raw: u32) -> Glyph needs { blood_
 
 /// Draws a glyph on the desk. One that no font has becomes an empty box.
 fn Fonts.draw_or_box(mut f: Fonts, style: TextStyle, ch: u32) -> blood_sys.GlyphMetrics needs { blood_sys.Font } {
-    let drawn = f.set.rasterize(style.face, ch, style.size, mut f.desk) catch { blood_sys.FontError { .. } => .None }
+    let drawn: Option<blood_sys.GlyphMetrics> = .None
+    loop {
+        let got = try f.set.rasterize(style.face, ch, style.size, mut f.desk)
+        match got {
+            .Ok(m) => { drawn = m; break }
+            .Err(blood_sys.FontError { code }) => {
+                if code == std.os.ERANGE && f.desk.len() < MAX_GLYPH_BYTES {
+                    let next = std.num.min(f.desk.len() * 4, MAX_GLYPH_BYTES)
+                    f.desk = Vec.filled(next, 0)
+                    continue
+                }
+                drawn = .None
+                break
+            }
+        }
+    }
     if drawn is .Some(m) { return m }
     let side = std.num.clamp(style.size / 128, 1, 256).to_u32()
     let tall = side + side / 2
+    let need = side.to_u64() * tall.to_u64()
+    if f.desk.len() < need { f.desk = Vec.filled(std.num.min(std.num.max(need, f.desk.len() * 2), MAX_GLYPH_BYTES), 0) }
     for y in 0..tall {
         for x in 0..side {
             let edge = x == 0 || y == 0 || x + 1 == side || y + 1 == tall
@@ -97,6 +126,7 @@ pub fn Look.plain(style: TextStyle, color: Color) -> Look { Look { style, color,
 /// `spans` in order, clipped to a text of `len` bytes, with empty ones gone and those that touch or
 /// overlap made one.
 pub fn merge_spans(spans: [Span], len: u64) -> Vec<Span> {
+    if spans.len() == 0 { return [] }
     let sorted = [Span { start: s.start, end: std.num.min(s.end.to_u64(), len).to_u32() } for s in spans]
     sorted.retain({ s => s.start < s.end })
     sorted.sort_by { a, b => a.start.cmp(b.start) }
@@ -108,7 +138,7 @@ pub fn merge_spans(spans: [Span], len: u64) -> Vec<Span> {
     out
 }
 
-const ELLIPSIS: str = "…"
+const ELLIPSIS_CH: u32 = 0x2026
 
 /// The width of `text[0..until]`, in 1/64 pixel. A character is marked when its first byte is in
 /// one of `spans`, which are in order.
@@ -138,7 +168,7 @@ pub fn Fonts.measure(mut f: Fonts, text: str, style: TextStyle) -> i32 needs { b
 /// How many bytes of `text` fit in `room` pixels. When not all do, there is room for `…` after them.
 pub fn Fonts.fit(mut f: Fonts, text: str, spans: [Span], look: Look, room: i32) -> u64 needs { blood_sys.Font } {
     let limit = room.saturating_mul(64)
-    let dots = f.walk(ELLIPSIS, [], Look.plain(look.style, look.color), ELLIPSIS.len())
+    let dots = f.glyph(look.style, ELLIPSIS_CH).m.advance
     let pen: i32 = 0
     let at: u64 = 0
     let next: u64 = 0
@@ -159,34 +189,55 @@ pub fn Fonts.fit(mut f: Fonts, text: str, spans: [Span], look: Look, room: i32) 
 /// than `room` pixels. Returns the width it took.
 pub fn Fonts.draw(mut f: Fonts, mut c: Canvas, x: i32, y: i32, text: str, spans: [Span], look: Look, room: i32) -> i32 needs { blood_sys.Font } {
     if room <= 0 { return 0 }
-    let fits = f.fit(text, spans, look, room)
-    let pen = f.draw_run(mut c, x * 64, y, text, spans, look, fits)
-    if fits < text.len() {
-        let dots = Look.plain(look.style, look.color)
-        // Without room for even the dots, nothing is better than something cut in half.
-        if f.walk(ELLIPSIS, [], dots, ELLIPSIS.len()) <= room.saturating_mul(64) {
-            pen = f.draw_run(mut c, pen, y, ELLIPSIS, [], dots, ELLIPSIS.len())
-        }
-    }
-    (pen - x * 64 + 63) / 64
-}
-
-/// Draws `text[0..until]` with the pen at `pen`, in 1/64 pixel, and returns where the pen stops.
-fn Fonts.draw_run(mut f: Fonts, mut c: Canvas, pen: i32, y: i32, text: str, spans: [Span], look: Look, until: u64) -> i32 needs { blood_sys.Font } {
+    let limit = room.saturating_mul(64)
+    let dot_g = f.glyph(look.style, ELLIPSIS_CH)
+    let dots = dot_g.m.advance
+    let atlas_len = f.atlas.len()
+    f.run.clear()
+    let pen: i32 = 0
     let at: u64 = 0
     let next: u64 = 0
-    let now = pen
-    while at < until {
+    let kept_count: u64 = 0
+    let overflowed = false
+    while at < text.len() {
         let d = std.text.decode_char(text, at)
-        let marked = is_marked(spans, mut next, at)
+        let marked = spans.len() > 0 && is_marked(spans, mut next, at)
         let g = f.glyph(if marked { look.marked_style } else { look.style }, d.c)
+        pen = pen.saturating_add(g.m.advance)
+        if pen > limit {
+            overflowed = true
+            break
+        }
+        f.run.push(PlacedGlyph { g, marked })
+        at += d.len
+        if pen + dots <= limit { kept_count = f.run.len() }
+    }
+    // If the atlas was cleared mid-loop, glyph offsets stored before the clear are invalid: re-fetch once.
+    if f.atlas.len() < atlas_len {
+        return f.draw(mut c, x, y, text, spans, look, room)
+    }
+    let count = if overflowed { kept_count } else { f.run.len() }
+    let now = x * 64
+    let atlas: [u8] = f.atlas.view_of()
+    for i in 0..count {
+        let pg = f.run[i]
+        let g = pg.g
         if g.m.w > 0 {
             let to = g.at + g.m.w.to_u64() * g.m.h.to_u64()
             let left = ((now + 32) >> 6) + g.m.left
-            c.draw_mask(left, y - g.m.top, g.m.w, g.m.h, f.atlas.view_of()[g.at..to], if marked { look.marked_color } else { look.color })
+            c.draw_mask(left, y - g.m.top, g.m.w, g.m.h, atlas[g.at..to], if pg.marked { look.marked_color } else { look.color })
         }
         now = now.saturating_add(g.m.advance)
-        at += d.len
     }
-    now
+    if overflowed && dots <= limit {
+        // Re-fetch dot_g only if atlas cleared; otherwise dot_g is guaranteed valid.
+        let dg = f.glyph(look.style, ELLIPSIS_CH)
+        if dg.m.w > 0 {
+            let to = dg.at + dg.m.w.to_u64() * dg.m.h.to_u64()
+            let left = ((now + 32) >> 6) + dg.m.left
+            c.draw_mask(left, y - dg.m.top, dg.m.w, dg.m.h, f.atlas.view_of()[dg.at..to], look.color)
+        }
+        now = now.saturating_add(dg.m.advance)
+    }
+    (now - x * 64 + 63) / 64
 }

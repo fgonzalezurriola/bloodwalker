@@ -173,28 +173,78 @@ const TRNS: u32 = 0x7452_4E53
 
 /// Undoes each row's filter in place. `row` bytes follow each filter byte, and `step` is the
 /// distance to the same sample of the pixel before.
+@overflow(wrap)
 priv fn undo_filters(mut raw: Vec<u8>, row: u64, step: u64) fails { PngError } {
     let stride = row + 1
-    for y in 0..raw.len() / stride {
+    let rows = raw.len() / stride
+    for y in 0..rows {
         let start = y * stride
         let filter = raw[start]
         if filter > 4 { fail .Malformed }
-        for x in 0..row {
-            let i = start + 1 + x
-            let left: u32 = if x >= step { raw[i - step].to_u32() } else { 0 }
-            let up: u32 = if y > 0 { raw[i - stride].to_u32() } else { 0 }
-            let corner: u32 = if y > 0 && x >= step { raw[i - stride - step].to_u32() } else { 0 }
-            let guess = match filter { 0 => 0u32, 1 => left, 2 => up, 3 => (left + up) / 2, _ => paeth(left, up, corner) }
-            raw[i] = ((raw[i].to_u32() + guess) & 0xFF).to_u8()
+        let base = start + 1
+        match filter {
+            0 => {}
+            1 => {
+                for x in step..row {
+                    raw[base + x] = (raw[base + x].to_u32() + raw[base + x - step].to_u32()).to_u8()
+                }
+            }
+            2 => {
+                if y > 0 {
+                    let prev = base - stride
+                    for x in 0..row {
+                        raw[base + x] = (raw[base + x].to_u32() + raw[prev + x].to_u32()).to_u8()
+                    }
+                }
+            }
+            3 => {
+                if y > 0 {
+                    let prev = base - stride
+                    let lim = std.num.min(step, row)
+                    for x in 0..lim {
+                        raw[base + x] = (raw[base + x].to_u32() + (raw[prev + x].to_u32() >> 1)).to_u8()
+                    }
+                    for x in step..row {
+                        let avg = (raw[base + x - step].to_u32() + raw[prev + x].to_u32()) >> 1
+                        raw[base + x] = (raw[base + x].to_u32() + avg).to_u8()
+                    }
+                } else {
+                    for x in step..row {
+                        raw[base + x] = (raw[base + x].to_u32() + (raw[base + x - step].to_u32() >> 1)).to_u8()
+                    }
+                }
+            }
+            _ => {
+                if y > 0 {
+                    let prev = base - stride
+                    let lim = std.num.min(step, row)
+                    for x in 0..lim {
+                        raw[base + x] = (raw[base + x].to_u32() + raw[prev + x].to_u32()).to_u8()
+                    }
+                    for x in step..row {
+                        let g = paeth(raw[base + x - step].to_u32(), raw[prev + x].to_u32(), raw[prev + x - step].to_u32())
+                        raw[base + x] = (raw[base + x].to_u32() + g).to_u8()
+                    }
+                } else {
+                    for x in step..row {
+                        raw[base + x] = (raw[base + x].to_u32() + raw[base + x - step].to_u32()).to_u8()
+                    }
+                }
+            }
         }
     }
 }
 
+@inline
+@overflow(wrap)
 priv fn paeth(a: u32, b: u32, c: u32) -> u32 {
-    let p = a.to_i32() + b.to_i32() - c.to_i32()
-    let pa = (p - a.to_i32()).abs()
-    let pb = (p - b.to_i32()).abs()
-    let pc = (p - c.to_i32()).abs()
+    let ai = a.to_i32()
+    let bi = b.to_i32()
+    let ci = c.to_i32()
+    let p = ai + bi - ci
+    let pa = (p - ai).abs()
+    let pb = (p - bi).abs()
+    let pc = (p - ci).abs()
     if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
 }
 
@@ -261,21 +311,41 @@ pub fn Image.scaled(m: Image, w: u32, h: u32) -> Image requires w > 0 && h > 0 &
     Image { w, h, px }
 }
 
+@overflow(wrap)
 fn Image.average(m: Image, x0: f32, y0: f32, x1: f32, y1: f32) -> u32 {
-    let sums: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let s0: f32 = 0.0
+    let s1: f32 = 0.0
+    let s2: f32 = 0.0
+    let s3: f32 = 0.0
     let total: f32 = 0.0
-    for y in std.f32.floor(y0).to_u32()..std.num.min(std.f32.ceil(y1).to_u32(), m.h) {
+    let sy0 = std.f32.floor(y0).to_u32()
+    let sy1 = std.num.min(std.f32.ceil(y1).to_u32(), m.h)
+    let sx0 = std.f32.floor(x0).to_u32()
+    let sx1 = std.num.min(std.f32.ceil(x1).to_u32(), m.w)
+    let mw = m.w.to_u64()
+    for y in sy0..sy1 {
         let tall = std.f32.min(y1, (y + 1).to_f32()) - std.f32.max(y0, y.to_f32())
-        for x in std.f32.floor(x0).to_u32()..std.num.min(std.f32.ceil(x1).to_u32(), m.w) {
+        if tall <= 0.0 { continue }
+        let row = y.to_u64() * mw
+        let line: [u32] = m.px.view_of()[row + sx0.to_u64()..row + sx1.to_u64()]
+        let n = line.len()
+        for i in 0..n {
+            let x = sx0 + i.to_u32()
             let share = tall * (std.f32.min(x1, (x + 1).to_f32()) - std.f32.max(x0, x.to_f32()))
             if share <= 0.0 { continue }
-            let p = m.px[y.to_u64() * m.w.to_u64() + x.to_u64()]
-            for k in 0u32..4 { sums[k.to_u64()] += share * ((p >> (k * 8)) & 0xFF).to_f32() }
+            let p = line[i]
+            s0 += share * (p & 0xFF).to_f32()
+            s1 += share * ((p >> 8) & 0xFF).to_f32()
+            s2 += share * ((p >> 16) & 0xFF).to_f32()
+            s3 += share * (p >> 24).to_f32()
             total += share
         }
     }
     if total <= 0.0 { return 0 }
-    let out: u32 = 0
-    for k in 0u32..4 { out = out | (std.num.min((sums[k.to_u64()] / total + 0.5).to_u32(), 255) << (k * 8)) }
-    out
+    let inv = 1.0 / total
+    let c0 = std.num.min((s0 * inv + 0.5).to_u32(), 255)
+    let c1 = std.num.min((s1 * inv + 0.5).to_u32(), 255)
+    let c2 = std.num.min((s2 * inv + 0.5).to_u32(), 255)
+    let c3 = std.num.min((s3 * inv + 0.5).to_u32(), 255)
+    c0 | (c1 << 8) | (c2 << 16) | (c3 << 24)
 }

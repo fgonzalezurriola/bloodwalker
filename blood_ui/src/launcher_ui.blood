@@ -127,7 +127,16 @@ pub fn Renderer.close(move r: Renderer) needs { blood_sys.Font } {
 pub fn Renderer.draw(mut r: Renderer, view: LauncherView, logical_w: u32, logical_h: u32, scale_120: u32) -> Layout needs { blood_sys.Font, std.sys.Fs } {
     let l = Layout.compute(logical_w, logical_h, scale_120)
     r.canvas.resize(l.card.x1.to_u32(), l.card.y1.to_u32())
-    r.canvas.clear()
+    // `draw_card` fills the whole interior with opaque SURFACE; only the four rounded corners need clearing.
+    let corner = dots(RADIUS, scale_120) + 1
+    if l.card.w() < 2 * corner || l.card.h() < 2 * corner {
+        r.canvas.clear()
+    } else {
+        r.canvas.clear_rect(Rect.sized(0, 0, corner, corner))
+        r.canvas.clear_rect(Rect.sized(l.card.x1 - corner, 0, corner, corner))
+        r.canvas.clear_rect(Rect.sized(0, l.card.y1 - corner, corner, corner))
+        r.canvas.clear_rect(Rect.sized(l.card.x1 - corner, l.card.y1 - corner, corner, corner))
+    }
     r.draw_card(l)
     r.draw_search(l, view)
     if view.rows.len() == 0 { r.draw_empty(l, view.empty) } else { r.draw_rows(l, view) }
@@ -306,7 +315,11 @@ fn Renderer.draw_row(mut r: Renderer, l: Layout, at: Rect, row: RowView, slot: u
     let look = Look { style: big, color: rgb(ON_SURFACE), marked_style: TextStyle { face: .Bold, ..big }, marked_color: rgb(PRIMARY) }
     let title_mid = if row.subtitle.len() > 0 { mid - dots(9, s) } else { mid }
     let base = r.baseline(title_mid, big)
-    r.fonts.draw(mut r.canvas, left, base, row.title, merge_spans(row.spans, row.title.len()), look, room)
+    if row.spans.len() == 0 {
+        r.fonts.draw(mut r.canvas, left, base, row.title, [], look, room)
+    } else {
+        r.fonts.draw(mut r.canvas, left, base, row.title, merge_spans(row.spans, row.title.len()), look, room)
+    }
     if row.subtitle.len() > 0 {
         let small = text_style(.Regular, 12, l)
         let under = r.baseline(mid + dots(11, s), small)

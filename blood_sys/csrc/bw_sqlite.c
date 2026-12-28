@@ -130,8 +130,12 @@ int32_t bw_sq_text_copy(uint64_t stmt, int32_t col, uint8_t *buf, size_t cap) {
     return SQLITE_OK;
 }
 
-/* Ends the statement and with it the read transaction it held. */
+/* Ends the statement and with it the read transaction it held, and drops cached B-tree pages so
+ * idle connections do not hold a multi-megabyte SQLite page cache in RSS. */
 void bw_sq_finalize(uint64_t st) {
-    sqlite3_reset((sqlite3_stmt *)(uintptr_t)st);
-    sqlite3_finalize((sqlite3_stmt *)(uintptr_t)st);
+    sqlite3_stmt *stmt = (sqlite3_stmt *)(uintptr_t)st;
+    sqlite3 *db = stmt ? sqlite3_db_handle(stmt) : NULL;
+    sqlite3_reset(stmt);
+    sqlite3_finalize(stmt);
+    if (db) (void)sqlite3_db_release_memory(db);
 }

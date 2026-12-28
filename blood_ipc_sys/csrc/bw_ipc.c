@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <malloc.h>
 #include <poll.h>
 #include <pwd.h>
 #include <signal.h>
@@ -519,3 +520,6 @@ int32_t bw_resident_kib(uint64_t *out) {
     *out = strtoull(resident, NULL, 10) * ((uint64_t)sysconf(_SC_PAGESIZE) / 1024);
     return 0;
 }
+
+/* Asks glibc to return unused freed heap and thread-arena pages back to the kernel. */
+void bw_trim_memory(void) { (void)malloc_trim(0); }

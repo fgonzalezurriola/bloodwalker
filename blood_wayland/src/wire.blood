@@ -401,11 +401,18 @@ fn Conn.refusal(c: Conn, id: u32, iface: Iface, since: u32, op: u32, len: u64) -
     .None
 }
 
-/// Queues a request whose arguments are all single words.
+/// Queues a request whose arguments are all single words, writing directly into `tx`.
 pub fn Conn.send(mut c: Conn, id: u32, iface: Iface, since: u32, op: u32, args: [u32]) needs { blood_sys.WlOs } fails { WireError } {
-    let body = std.bytes.Bytes.with_capacity(args.len() * 4)
-    for word in args { body.push_u32_le(word) }
-    c.send_raw(id, iface, since, op, body, .None)?
+    let body_len = args.len() * 4
+    let why = c.refusal(id, iface, since, op, body_len)
+    if why is .Some(_) {
+        c.shut_down()
+        let .Some(e) = move why else { fail .Closed }
+        fail e
+    }
+    c.tx.push_u32_le(id)
+    c.tx.push_u32_le(((HEADER + body_len).to_u32() << 16) | op)
+    for word in args { c.tx.push_u32_le(word) }
 }
 
 /// Writes what the socket takes, without waiting. What is left waits for the next call. Each

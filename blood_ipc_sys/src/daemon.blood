@@ -23,6 +23,7 @@ pub shareable extern service Resident {
     priv fn watch_dir(fd: i32, path: [u8], mut id: i32) -> i32 = "bw_watch_dir"
     priv fn unwatch(fd: i32, id: i32) -> i32 = "bw_unwatch"
     priv fn resident_kib(mut out: u64) -> i32 = "bw_resident_kib"
+    priv fn trim_memory() = "bw_trim_memory"
 }
 
 pub const SOCKET_NAME: str = "bloodwalker.sock"
@@ -35,6 +36,9 @@ pub fn resident_kib() -> u64 needs { Resident } {
     let kib: u64 = 0
     if Resident.resident_kib(mut kib) == 0 { kib } else { 0 }
 }
+
+/// Returns unused heap and arena pages to the OS.
+pub fn trim_memory() needs { Resident } { Resident.trim_memory() }
 
 /// Signals as something to poll. Give it back with `close`.
 pub linear struct Signals { priv fd: i32 }

@@ -54,6 +54,7 @@ priv fn run_reader(session: Session, asks: std.sync.Channel<Ask>, news: std.sync
             bell.ring()
             if kinds == 0 { break }
         }
+        blood_ipc_sys.trim_memory()
     }
 }
 
@@ -269,6 +270,8 @@ fn Stage.hide(mut s: Stage) needs { Seat } {
     s.wanted = .None
     s.meter.waiting_since = 0
     s.window.hide() catch { why => s.lose(why) }
+    s.renderer.canvas.release()
+    blood_ipc_sys.trim_memory()
 }
 
 /// Hands over what was chosen, now that the window is gone.
@@ -340,12 +343,15 @@ fn Stage.draw(mut s: Stage) needs { Seat } {
 
 /// Draws what the next window will start with, so that its letters and pictures are ready.
 fn Stage.draw_ahead(mut s: Stage) needs { Seat } {
+    s.renderer.icons.warm_index()
     let modes: [Mode] = if s.counts.clips > 0 { [.Clipboard, .All] } else { [.All] }
     for mode in modes {
         s.launcher.reset(mode, unix_now())
         s.launcher.set_visible(s.layout.visible)
         let _ = s.renderer.draw(s.launcher.view(), s.size.logical_w, s.size.logical_h, s.size.scale_120)
     }
+    s.renderer.canvas.release()
+    blood_ipc_sys.trim_memory()
 }
 
 fn Stage.take_news(mut s: Stage, move n: News, lines: Lines) needs { Seat } {
@@ -499,6 +505,7 @@ fn Stage.run(mut s: Stage, signals: blood_ipc_sys.Signals, wake: blood_ipc_sys.E
     needs { Seat } fails { std.os.Errno } {
     let fds: Vec<i32> = []
     let events: Vec<i32> = []
+    let got: Vec<i32> = []
     let came: Vec<blood_wayland.WindowEvent> = []
     let requests: Vec<blood_ipc_sys.Request> = []
     while !s.is_over {
@@ -509,17 +516,20 @@ fn Stage.run(mut s: Stage, signals: blood_ipc_sys.Signals, wake: blood_ipc_sys.E
         for fd in [signals.fd(), s.watch.fd(), wake.fd()] { fds.push(fd); events.push(blood_ipc_sys.POLLIN) }
         s.window.interest(mut fds, mut events)
         s.server.interest(mut fds, mut events)
-        let got: Vec<i32> = Vec.filled(fds.len(), 0)
+        got.clear()
+        for _ in 0..fds.len() { got.push(0) }
         let must_yield = is_alone && s.busy.left_ms() > 0
         blood_ipc_sys.poll_many(fds, events, mut got, if must_yield { 0 } else { s.timeout_ms() })?
         let at = std.perf.now_ns()
-        while signals.next() is .Some(signal) {
-            match signal {
-                .Stop => s.is_over = true
-                .Child => { while (blood_ipc_sys.reap() catch { std.os.Errno { .. } => .None }) is .Some(_) {} }
+        if got[0] != 0 {
+            while signals.next() is .Some(signal) {
+                match signal {
+                    .Stop => s.is_over = true
+                    .Child => { while (blood_ipc_sys.reap() catch { std.os.Errno { .. } => .None }) is .Some(_) {} }
+                }
             }
         }
-        if s.window.is_connected() {
+        if s.window.is_connected() && (got[3] != 0 || got[4] != 0 || s.window.timeout_ms() >= 0) {
             came.clear()
             s.window.on_poll(got[3], mut came) catch { why => s.lose(why) }
             for e in came { s.take_event(e, at, lines) }
@@ -528,9 +538,12 @@ fn Stage.run(mut s: Stage, signals: blood_ipc_sys.Signals, wake: blood_ipc_sys.E
         s.server.serve(mut requests)
         for r in requests { let answer = s.obey(r.line, lines); s.server.reply(r.client, answer) }
         if got[1] != 0 { s.take_changes() }
-        wake.lower()
-        while news.try_recv() is .Ok(n) { s.take_news(n, lines) }
-        if must_yield && news.recv_timeout(2_000_000) is .Ok(n) { s.take_news(n, lines) }
+        if got[2] != 0 {
+            wake.lower()
+            while news.try_recv() is .Ok(n) { s.take_news(n, lines) }
+        } else if must_yield && news.recv_timeout(2_000_000) is .Ok(n) {
+            s.take_news(n, lines)
+        }
     }
 }
 
