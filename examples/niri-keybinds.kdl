@@ -1,0 +1,4 @@
+binds {
+    Mod+A hotkey-overlay-title="App Launcher: Bloodwalker" { spawn "bloodwalker" "toggle"; }
+    Mod+V hotkey-overlay-title="Clipboard: Bloodwalker" { spawn "bloodwalker" "toggle" "-m" "clipboard"; }
+}

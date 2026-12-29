@@ -371,6 +371,14 @@ test "what each system entry starts" {
         }
         assert told == ["noctalia msg session lock", "overview", "reload", "systemctl suspend", "systemctl reboot", "systemctl poweroff"]
         assert [e.confirm.clone() for e in system_entries()] == ["", "", "", "Suspend", "Reboot", "Shutdown"]
+        // Without noctalia on PATH, Lock Screen falls back to `loginctl lock-session`.
+        std.sys.Fs.remove(t.join("noctalia")?)?
+        std.sys.Fs.symlink("/bin/true", t.join("loginctl")?)?
+        let fallback = match prepare(system_entries()[0], "", session)? {
+            .Start(plan) => std.text.join(plan.argv, " ")
+            _ => "other"
+        }
+        assert fallback == "loginctl lock-session"
     }
 }
 

@@ -22,7 +22,7 @@ pub fn sample_entries() -> Vec<Entry> {
         sample_thread(1, "Implementar Hito 2 de bloodwalker", "bloodwalker", 6)
         sample_thread(2, "Genealogía de la familia: árbol y fuentes", "genealogia", 5)
         sample_thread(3, "Blood compiler: ownership and linear types", "motor-blood", 5)
-        sample_thread(4, "Revisar compras de Praga ñandú", "chequia-precios", 4)
+        sample_thread(4, "Revisar compras del mercado ñandú", "recetas-diarias", 4)
         sample_thread(5, "Příliš žluťoučký kůň úpěl ďábelské ódy", "aprender-checo", 3)
         sample_thread(6, "Fix the flaky checkout test that only fails on Tuesdays when the cache is cold", "web-game", 2)
         sample_window(11, "ARCHITECTURE.md — bloodwalker — Visual Studio Code", "code")
@@ -61,7 +61,7 @@ pub fn sample_clips() -> Vec<Entry> {
         sample_clip(4, 8000, false, "https://wayland.app/protocols/wlr-layer-shell-unstable-v1#zwlr_layer_surface_v1:event:configure")
         sample_clip(5, 90000, true, "fn main() -> u8 {\n    0\n}")
         sample_clip(6, 260000, false, "git commit --amend --no-edit")
-        sample_clip(7, 400000, true, "Francouzská 12, 120 00 Praha 2")
+        sample_clip(7, 400000, true, "Calle Mayor 42, 28013 Madrid")
     ]
 }
 

@@ -42,6 +42,7 @@ pub enum Action {
     CopyText { text: str }
     /// Puts back what the clipboard's history has under `id`.
     CopyClip { id: str }
+    LockScreen
     ToggleOverview
     /// Has the daemon read everything again.
     Reload

@@ -30,9 +30,18 @@ pub fn prepare(entry: Entry, t3_bin: str, session: Session) -> Prepared needs { 
         .FocusWindow { id } => .Focus { id }
         .CopyText { text } => .Copy { plan: plan_copy(["-n"], session)?, bytes: text.clone() }
         .CopyClip { id } => prepare_clip(id, session)?
+        .LockScreen => .Start(plan_lock(session)?)
         .ToggleOverview => .Overview
         .Reload => .Reload
     }
+}
+
+/// Prefers Noctalia when installed, otherwise falls back to systemd's `loginctl lock-session`.
+priv fn plan_lock(session: Session) -> Plan needs { blood_ipc_sys.Ipc } fails { LaunchError } {
+    if find_program("noctalia", session.path) is .Some(_) {
+        return plan_launch(["noctalia", "msg", "session", "lock"], "", false, session)?
+    }
+    plan_launch(["loginctl", "lock-session"], "", false, session)?
 }
 
 /// Reads the clip `id` from the history as it is now. The entry shown held only a glimpse of it.

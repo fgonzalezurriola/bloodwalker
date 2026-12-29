@@ -8,7 +8,7 @@ pub fn system_entries() -> Vec<Entry> {
     [
         Entry {
             id: "sys:lock", kind: .System, title: "Lock Screen", subtitle: "Ask for the password to go on", keywords: "session password away"
-            icon: "lock", action: run_program(["noctalia", "msg", "session", "lock"])
+            icon: "lock", action: .LockScreen
         }
         Entry {
             id: "sys:overview", kind: .System, title: "Toggle Overview", subtitle: "Show every workspace and window", keywords: "niri workspaces expose"

@@ -163,7 +163,7 @@ test "windows borrow the icon of their application" {
     let app = sample_app("Firefox", "", "")
     app.id = "desktop:org.mozilla.firefox.desktop"
     app.icon = "firefox-logo"
-    let windows: Vec<Entry> = [sample_window(1, "Praga", "org.mozilla.Firefox"), sample_window(2, "Other", "unknown-app")]
+    let windows: Vec<Entry> = [sample_window(1, "Docs", "org.mozilla.Firefox"), sample_window(2, "Other", "unknown-app")]
     link_window_icons([app], mut windows)
     assert windows[0].icon == "firefox-logo" && windows[1].icon == "unknown-app"
 }

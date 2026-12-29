@@ -19,7 +19,7 @@ All **3 CRITICAL** (C1–C3) and **12 HIGH** (H1–H12) findings from the Hito 0
     `t3code://threads/<environmentId>/<threadId>`
   - Launch handler (`com.t3tools.T3Code.desktop`): `/opt/t3code-nightly-bin/t3code %U`.
   - Niri `app_id`: `com.t3tools.T3Code`.
-- **Visual baseline**: Noctalia theme (`/home/fgonz/.config/walker/themes/noctalia/style.css`):
+- **Visual baseline**: Noctalia theme (`~/.config/walker/themes/noctalia/style.css`):
   - `surface`: `#181818`, `surfaceVariant`: `#282828`, `onSurface`: `#e4e4ef`, `onSurfaceVariant`: `#95a99f`, `primary`: `#ffdd33`, `secondary`: `#96a6c8`, `error`: `#f43841`, `outline`: `#646464`.
 
 ---
@@ -29,7 +29,7 @@ All **3 CRITICAL** (C1–C3) and **12 HIGH** (H1–H12) findings from the Hito 0
 Splitting minimal IPC/OS FFI (`blood_ipc_sys`) from desktop/UI/SQLite FFI (`blood_sys`) ensures the thin client binary (`bloodwalker`) links **zero** FreeType, Fontconfig, SQLite, or xkbcommon shared libraries (addresses M4).
 
 ```
-/home/fgonz/dev/bloodwalker/
+bloodwalker/
 ├── workspace.blood
 ├── ARCHITECTURE.md
 ├── blood_fff/              # Pure Blood fuzzy search engine, Unicode folding, ranking, frecency
@@ -203,7 +203,7 @@ Splitting minimal IPC/OS FFI (`blood_ipc_sys`) from desktop/UI/SQLite FFI (`bloo
 ### 5. SQLite & T3 Code provider (`t3code.blood`) — resolves H7, H8, H9, H10, M6, M7
 - **Honest WAL safety contract (H7)**:
   - Short-lived, strictly read-only SQLite transactions that minimize interference with T3 Code's writer/checkpointer.
-  - Opens trusted absolute path `/home/fgonz/.t3/userdata/statev2.sqlite` with `SQLITE_OPEN_READONLY` (no URI injection). Verifies `sqlite3_db_readonly(db, "main") == 1`. Sets `PRAGMA query_only = ON; PRAGMA trusted_schema = OFF; PRAGMA busy_timeout = 20;` and disables extension loading (`sqlite3_enable_load_extension(db, 0)`). An authorizer then allows only `SELECT`, column reads, functions and the `data_version`/`table_info` pragmas, and no transaction may be open after a query. Never runs checkpoints, journal-mode changes, or writable fallbacks; never uses `immutable=1` or `nolock=1` on the live DB.
+  - Opens trusted absolute path `$HOME/.t3/userdata/statev2.sqlite` with `SQLITE_OPEN_READONLY` (no URI injection). Verifies `sqlite3_db_readonly(db, "main") == 1`. Sets `PRAGMA query_only = ON; PRAGMA trusted_schema = OFF; PRAGMA busy_timeout = 20;` and disables extension loading (`sqlite3_enable_load_extension(db, 0)`). An authorizer then allows only `SELECT`, column reads, functions and the `data_version`/`table_info` pragmas, and no transaction may be open after a query. Never runs checkpoints, journal-mode changes, or writable fallbacks; never uses `immutable=1` or `nolock=1` on the live DB.
   - Copies rows out immediately and calls `sqlite3_reset` / `sqlite3_finalize` to release the read snapshot before any folding or indexing.
   - On `SQLITE_BUSY`/`LOCKED`/`CANTOPEN`/`IOERR`/`SCHEMA`, keeps the last valid immutable snapshot and retries with bounded backoff.
 - **Invalidation (H8)**:

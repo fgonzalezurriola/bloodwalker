@@ -1,0 +1,132 @@
+# bloodwalker
+
+A Wayland application launcher, clipboard manager, and command palette for Linux and [Niri](https://github.com/YaLTeR/niri), written from scratch in [Blood](https://blood-lang.org) (`v0.0.19`).
+
+It replaces a GTK4/Go Walker + Elephant setup (`246 MiB` across 11 packages) with three compiled binaries (`3.5 MB` total), a pure-Blood Wayland wire protocol client, a SIMD fuzzy matcher, a 2D SDF software renderer, and native read-only integration with [T3 Code](https://t3.codes).
+
+![Walker + Elephant vs bloodwalker](docs/assets/walker-vs-bloodwalker.png)
+
+## Screenshots
+
+| Unified launcher (1×) | HiDPI search & highlighting (1.5×) |
+|---|---|
+| ![Default launcher](docs/assets/launcher-default.png) | ![HiDPI search](docs/assets/launcher-search-hidpi.png) |
+
+| Clipboard history (`Mod+V`) | Inline calculator (`=`) | Destructive confirmation (`>`) |
+|---|---|---|
+| ![Clipboard mode](docs/assets/launcher-clipboard.png) | ![Calculator](docs/assets/launcher-calc.png) | ![System confirm](docs/assets/launcher-confirm.png) |
+
+## What is inside
+
+The workspace splits into seven packages with `0` uses of `std.Unsafe`:
+
+| Package | Role | Native dependencies |
+|---|---|---|
+| `blood_fff` | Fuzzy matcher, Unicode/diacritic folding (`á -> a`, `ß -> ss`, combining marks), SIMD pre-scan, decaying frecency | None (pure Blood) |
+| `blood_wayland` | Wayland wire protocol client over `AF_UNIX` (`zwlr_layer_shell_v1`, `wp_fractional_scale_v1`, `wp_viewporter`, `wp_cursor_shape_manager_v1`, `wp_presentation`), double-buffered SHM | None directly (uses `blood_sys`) |
+| `blood_ui` | ARGB8888 2D SDF canvas, bounded FreeType glyph atlas, bounded pure-Blood PNG encoder/decoder, Noctalia-inspired UI | None directly (uses `blood_sys`) |
+| `blood_ipc_sys` | Minimal `AF_UNIX`, `flock`, `SO_PEERCRED`, `poll`, `signalfd`, `eventfd`, `inotify`, and `posix_spawn` shims | `libc` only |
+| `blood_sys` | Thin C boundary for Wayland `SCM_RIGHTS`/`memfd`/`mmap`, `xkbcommon` + compose dead keys, FreeType/Fontconfig, and read-only SQLite | `sqlite3`, `xkbcommon`, `freetype2`, `fontconfig` |
+| `bloodwalker` | Hot daemon (`bloodwalkerd`), providers (`.desktop`, T3 Code, Niri windows, calculator, clipboard, system), CLI & headless `render-png` tool (`bloodwalker-tool`) | Uses workspace packages |
+| `bloodwalker_cli` | Thin toggle client (`bloodwalker`, `363 KB`) | `libc.so.6` only (`blood_ipc_sys`) |
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for protocol state machines, FFI lifetime rules, and security invariants.
+
+## Features
+
+- **Applications (`.desktop`)**: XDG precedence, `Hidden=true` tombstones, `TryExec`, `OnlyShowIn`/`NotShowIn`, strict 3-stage `Exec=` parser without shell execution, `Terminal=true`, `Path=`, detached `posix_spawn` with `POSIX_SPAWN_SETSID` and `closefrom(3)`.
+- **T3 Code threads**: reads `$HOME/.t3/userdata/statev2.sqlite` strictly read-only (`SQLITE_OPEN_READONLY`, `PRAGMA query_only = ON`, `sqlite3_set_authorizer` blocking transactions/writes/config changes), tracks `PRAGMA data_version` plus DB and `-wal` identities, opens `t3code://threads/<environmentId>/<threadId>`, and focuses the T3 Code window in Niri.
+- **Niri windows**: direct non-blocking `AF_UNIX` JSON IPC over `$NIRI_SOCKET`.
+- **Clipboard history (`Mod+V` / `:` prefix)**: persistent text + PNG thumbnails in `$XDG_DATA_HOME/bloodwalker/clipboard/`, pinning (`Ctrl+P`), deletion (`Ctrl+D`), and `wl-paste --watch` ingestion. Never executes clipboard text or records it in app frecency.
+- **Inline calculator (`=` prefix or any math expression)**: pure-Blood recursive-descent parser (`+ - * / ^ % ()`, `sqrt`, `sin`, `cos`, `tan`, `ln`, `log`, `abs`, `floor`, `ceil`, `round`, `pi`, `e`); `Enter` copies the result via `wl-copy -n`.
+- **System actions (`>` prefix)**: Lock Screen (`noctalia` if installed, else `loginctl lock-session`), Niri Overview, Reload, plus double-`Enter` confirmation for Suspend, Reboot, and Shutdown.
+- **Keyboard & Wayland**: full UTF-8 and dead-key accents via `xkbcommon` + compose (`á`, `ñ`, Czech diacritics), `timerfd` key repeat, fractional HiDPI scaling, `F1`–`F4` quick activation, `Ctrl+N`/`P`, `PageUp`/`PageDown`, pointer hover/click/scroll, and headless `render-png` for automated visual checks.
+
+## Benchmarks
+
+Measured with release binaries on Linux (AMD Zen 2, Wayland, Niri) with 125 apps, 988 T3 threads, 105 clipboard items, and 6 system actions:
+
+| Benchmark | Result |
+|---|---|
+| `bloodwalker toggle` (thin CLI process) | `1.8 ms` p50 |
+| Warm open → Wayland commit (1× mock / live Niri) | `2.91 ms` p50 / `4.05 ms` live |
+| Warm open → presentation (1× 120 Hz mock) | `6.32 ms` p50 / `7.09 ms` p95 |
+| Keystroke → commit (1× / 1.5× HiDPI) | `0.99 ms` p50 / `1.32 ms` p50 |
+| Warm software UI draw (680×480 / 1020×720) | `0.26 ms` / `0.54 ms` |
+| `blood_fff` search on 10,000 items | `0.17 ms` p50 / `0.43 ms` p99 (`0` warm allocs) |
+| `bloodwalkerd` idle memory after use | `16.8 MiB` RSS (`10.0 MiB` PSS, `5.9 MiB` Private_Dirty) |
+
+## Requirements
+
+- [Blood](https://blood-lang.org) `0.0.19` and `clang`
+- System libraries: `sqlite3`, `xkbcommon`, `freetype2`, `fontconfig`
+- Runtime tools for clipboard mode: `wl-clipboard` (`wl-copy`, `wl-paste`)
+- A Wayland compositor supporting `zwlr_layer_shell_v1` (built and tested for [Niri](https://github.com/YaLTeR/niri))
+
+## Build and install
+
+```bash
+blood check
+blood test --release
+
+blood build bloodwalker.daemon_main --release -o bin/bloodwalkerd
+blood build bloodwalker_cli.main --release -o bin/bloodwalker
+blood build bloodwalker.main --release -o bin/bloodwalker-tool
+
+install -Dm755 bin/bloodwalker ~/.local/bin/bloodwalker
+install -Dm755 bin/bloodwalkerd ~/.local/bin/bloodwalkerd
+install -Dm755 bin/bloodwalker-tool ~/.local/bin/bloodwalker-tool
+```
+
+Verify the thin client only links `libc`:
+
+```bash
+ldd ~/.local/bin/bloodwalker
+```
+
+### Systemd user services
+
+Copy the unit files from [examples/](examples/) and start them:
+
+```bash
+install -Dm644 examples/bloodwalkerd.service ~/.config/systemd/user/bloodwalkerd.service
+install -Dm644 examples/bloodwalker-clip-text.service ~/.config/systemd/user/bloodwalker-clip-text.service
+install -Dm644 examples/bloodwalker-clip-image.service ~/.config/systemd/user/bloodwalker-clip-image.service
+
+systemctl --user daemon-reload
+systemctl --user enable --now bloodwalkerd.service bloodwalker-clip-text.service bloodwalker-clip-image.service
+```
+
+### Niri keybinds
+
+Add to your Niri `binds { ... }` block (see [examples/niri-keybinds.kdl](examples/niri-keybinds.kdl)):
+
+```kdl
+Mod+A hotkey-overlay-title="App Launcher: Bloodwalker" { spawn "bloodwalker" "toggle"; }
+Mod+V hotkey-overlay-title="Clipboard: Bloodwalker" { spawn "bloodwalker" "toggle" "-m" "clipboard"; }
+```
+
+### Migrating from Walker / Elephant
+
+If you already have Elephant clipboard and app-frequency data in `~/.cache/elephant/`, preview and migrate it with Go (stdlib only):
+
+```bash
+go run scripts/migrate_elephant.go --dry-run
+go run scripts/migrate_elephant.go
+bloodwalker reload
+```
+
+## Usage
+
+- **Prefixes**: `t:` or `@t` (T3 Code threads), `$` (Niri windows), `:` (clipboard), `=` (calculator), `>` (system actions), `'` (exact folded substring).
+- **Keys**: `Up`/`Down`, `Ctrl+N`/`Ctrl+P`, `PageUp`/`PageDown`, `F1`–`F4` (quick open), `Enter` (activate/copy), `Ctrl+P` (pin in clipboard mode), `Ctrl+D` (delete in clipboard mode), `Esc` (close).
+- **T3 Code binary override**: pass `--t3-bin /path/to/t3code` to `bloodwalkerd` or `bloodwalker-tool` if T3 Code is not at `/opt/t3code-nightly-bin/t3code`.
+- **Headless PNG render & benchmark**:
+  ```bash
+  bloodwalker-tool render-png out.png --fixture --scale 1.5 --query "blood"
+  bloodwalker-tool bench --items 10000 --iters 200
+  ```
+
+## License
+
+[MIT](LICENSE)
