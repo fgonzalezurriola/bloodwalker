@@ -1,0 +1,12 @@
+[Unit]
+Description=Bloodwalker exchange rates update
+StartLimitIntervalSec=2h
+StartLimitBurst=6
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/bloodwalker-update-rates
+TimeoutStartSec=60
+# The network may not be there yet when the session starts.
+Restart=on-failure
+RestartSec=5min

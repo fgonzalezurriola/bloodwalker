@@ -12,6 +12,10 @@ It replaces a GTK4/Go Walker + Elephant setup (`126.6 MiB` for the 4 matching pr
 |---|---|
 | ![Default launcher](docs/assets/launcher-default.png) | ![HiDPI search](docs/assets/launcher-search-hidpi.png) |
 
+| Currency converter |
+|---|
+| ![Currency converter](docs/assets/launcher-currency.png) |
+
 | Clipboard history (`Mod+V`) | Inline calculator (`=`) | Destructive confirmation (`>`) |
 |---|---|---|
 | ![Clipboard mode](docs/assets/launcher-clipboard.png) | ![Calculator](docs/assets/launcher-calc.png) | ![System confirm](docs/assets/launcher-confirm.png) |
@@ -39,6 +43,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for protocol state machines, FFI lifetime
 - **Niri windows**: direct non-blocking `AF_UNIX` JSON IPC over `$NIRI_SOCKET`.
 - **Clipboard history (`Mod+V` / `:` prefix)**: persistent text + PNG thumbnails in `$XDG_DATA_HOME/bloodwalker/clipboard/`, pinning (`Ctrl+P`), deletion (`Ctrl+D`), and `wl-paste --watch` ingestion. Never executes clipboard text or records it in app frecency.
 - **Inline calculator (`=` prefix or any math expression)**: pure-Blood recursive-descent parser (`+ - * / ^ % ()`, `sqrt`, `sin`, `cos`, `tan`, `ln`, `log`, `abs`, `floor`, `ceil`, `round`, `pi`, `e`); `Enter` copies the result via `wl-copy -n`.
+- **Currency converter**: `500czk eur`, `$50 to clp`, `1.5k coronas a euros`, or just `500czk` for the two usual currencies. 35 currencies by code, symbol, or name in English, Spanish, and Czech, with typo tolerance from `blood_fff` when two currencies are named. `Enter` copies the plain number. The daemon never goes online: it reads `$XDG_DATA_HOME/bloodwalker/rates.tsv`, which [scripts/update-rates.sh](scripts/update-rates.sh) refreshes, and says so when it falls back to the built-in rates or when the file is more than 7 days old.
 - **System actions (`>` prefix)**: Lock Screen (`noctalia` if installed, else `loginctl lock-session`), Niri Overview, Reload, plus double-`Enter` confirmation for Suspend, Reboot, and Shutdown.
 - **Keyboard & Wayland**: full UTF-8 and dead-key accents via `xkbcommon` + compose (`á`, `ñ`, Czech diacritics), `timerfd` key repeat, fractional HiDPI scaling, `F1`–`F4` quick activation, `Ctrl+N`/`P`, `PageUp`/`PageDown`, pointer hover/click/scroll, and headless `render-png` for automated visual checks.
 
@@ -102,6 +107,20 @@ systemctl --user daemon-reload
 systemctl --user enable --now bloodwalkerd.service bloodwalker-clip-text.service bloodwalker-clip-image.service
 ```
 
+### Daily exchange rates (optional)
+
+`bloodwalker-update-rates` needs `curl` and `python3`, and is the only part that uses the network:
+
+```bash
+install -Dm755 scripts/update-rates.sh ~/.local/bin/bloodwalker-update-rates
+install -Dm644 examples/bloodwalker-rates.service ~/.config/systemd/user/bloodwalker-rates.service
+install -Dm644 examples/bloodwalker-rates.timer ~/.config/systemd/user/bloodwalker-rates.timer
+
+systemctl --user daemon-reload
+systemctl --user enable --now bloodwalker-rates.timer
+bloodwalker-update-rates
+```
+
 ### Niri keybinds
 
 Add to your Niri `binds { ... }` block (see [examples/niri-keybinds.kdl](examples/niri-keybinds.kdl)):
@@ -123,7 +142,7 @@ bloodwalker reload
 
 ## Usage
 
-- **Prefixes**: `t:` or `@t` (T3 Code threads), `$` (Niri windows), `:` (clipboard), `=` (calculator), `>` (system actions), `'` (exact folded substring).
+- **Prefixes**: `t:` or `@t` (T3 Code threads), `$` (Niri windows), `:` (clipboard), `=` (calculator and currencies), `>` (system actions), `'` (exact folded substring).
 - **Keys**: `Up`/`Down`, `Ctrl+N`/`Ctrl+P`, `PageUp`/`PageDown`, `F1`–`F4` (quick open), `Enter` (activate/copy), `Ctrl+P` (pin in clipboard mode), `Ctrl+D` (delete in clipboard mode), `Esc` (close).
 - **T3 Code binary override**: pass `--t3-bin /path/to/t3code` to `bloodwalkerd` or `bloodwalker-tool` if T3 Code is not at `/opt/t3code-nightly-bin/t3code`.
 - **Headless PNG render & benchmark**:

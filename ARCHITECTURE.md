@@ -81,6 +81,7 @@ bloodwalker/
 │       ├── t3code.blood    # Worker-owned read-only SQLite WAL loader, PRAGMA data_version + stat invalidation, validated deep-link & cancellable Niri activation
 │       ├── niri.blood      # Non-blocking AF_UNIX Niri IPC client (strict NIRI_SOCKET preference, bounded reads, deadline)
 │       ├── calc.blood      # Pure Blood recursive-descent math evaluator (Hito 3)
+│       ├── currency.blood  # Offline currency converter over rates.tsv and a blood_fff alias index
 │       ├── clipboard.blood # Own history (history.tsv + images/), pins, clip-ingest (Hito 3)
 │       ├── system.blood    # System & Niri actions with confirmation for destructive actions (Hito 3)
 │       ├── exec.blood      # Absolute-path posix_spawn(POSIX_SPAWN_SETSID, signal reset, close-from, /dev/null) + SIGCHLD reaping
@@ -266,6 +267,11 @@ bloodwalker/
   - bloodwalker keeps the clipboard's history itself, in `$XDG_DATA_HOME/bloodwalker/clipboard/` (0700, files 0600), fed by `wl-paste --watch bloodwalker-tool clip-ingest`. `history.tsv` has one line per clip, newest first: `id`, `text|image`, unix seconds, `0|1` pinned, media type, payload (`\t \n \r \\` escaped, or `images/<id>.png`). `id` is the first 128 bits of the content's SHA-256. At most 500 clips (pinned ones are never dropped for age), 64 KiB of text or 16 MiB of PNG each. Changes hold `flock` on `.lock` and replace the file atomically; `scripts/migrate_elephant.go` follows the same rules.
   - Clips show only with the `:` prefix or in clipboard mode. Their text is never executed, never recorded in frecency and never passed as an argument: `wl-copy` reads it from its input. A clip marked as sensitive by its owner is not kept.
   - Reboot, Shutdown and Suspend take a second `Enter`, and nothing but `Enter`: any other key takes the question back. They are left out of frecency too.
+- **Currency converter**:
+  - No network in any binary. `scripts/update-rates.sh` (curl and Python's standard library) writes `$XDG_DATA_HOME/bloodwalker/rates.tsv` atomically: `# date=`, `# base=EUR`, then a code and its rate per euro on each line. The reader task loads it (32 KiB and 300 rates at most) when its `stat` changes; an inotify watch on the directory tells when.
+  - Rates that the file lacks come from a table built in, and the result then says `offline fallback`.
+  - Every code, symbol, name and origin is one item of a small `blood_fff` index. A single currency must be spelt exactly. With two, a missing letter is found by the index and any other single slip by a Damerau-Levenshtein distance of one; any word that means nothing rejects the whole query.
+  - Conversions have ids that frecency does not take.
 - **Daemon tasks (as built)**:
   - Three tasks: the main loop (window, IPC, signals, watches), a *reader* (the only one to open the providers' files, coalescing what piled up; it publishes apps, windows and clips before the slower T3 threads) and a *launcher* (starts what was chosen once the window is gone; waiting for T3 Code's window ends when something else is asked for).
   - Nothing is polled but T3's database: once a minute and at each opening. Watches cover the application directories and the clipboard's.

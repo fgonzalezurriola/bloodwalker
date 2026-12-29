@@ -17,6 +17,9 @@ pub linear struct Sources {
     priv threads: Vec<Entry>
     priv windows: Vec<Entry>
     priv clips: Vec<Entry>
+    priv rates: RatesStore
+    /// The file that `rates` were read from, as it was then.
+    priv rates_file: blood_ipc_sys.FileStat
     /// The directories that hold desktop files.
     priv app_dirs: Vec<str>
     /// Whether to look for niri's socket when the one given does not answer.
@@ -27,7 +30,7 @@ pub linear struct Sources {
 pub fn Sources.new(session: Session) -> Sources {
     Sources {
         session: session.clone(), t3: T3Source.new(t3_data_dir(session)), usage: blood_fff.FrecencyStore.new()
-        apps: [], threads: [], windows: [], clips: [], app_dirs: [], finds_niri: false
+        apps: [], threads: [], windows: [], clips: [], rates: RatesStore.fallback(), rates_file: blood_ipc_sys.FileStat {}, app_dirs: [], finds_niri: false
     }
 }
 
@@ -79,8 +82,21 @@ pub fn Sources.refresh(mut s: Sources, kinds: u64) -> Vec<str> needs { blood_ipc
     }
     // Windows take their pictures from the applications.
     if kinds & (ProviderKind.Desktop.bit() | ProviderKind.NiriWindow.bit()) != 0 { link_window_icons(s.apps, mut s.windows) }
+    s.read_rates(mut notes)
     s.usage = load_usage(s.session, mut notes)
     notes
+}
+
+/// Reads the rates again if their file is not the one last read, which costs one `stat` when it is.
+/// Whichever kinds were asked for, so that no change is missed for long. Those built in stand in for a
+/// file that cannot be read.
+fn Sources.read_rates(mut s: Sources, mut notes: Vec<str>) needs { blood_ipc_sys.Ipc } {
+    let .Some(dir) = rates_dir(s.session) else { return }
+    let path = std.path.join(dir, RATES_NAME)
+    let file = blood_ipc_sys.stat(path) catch { std.os.Errno { .. } => blood_ipc_sys.FileStat {} }
+    if file.same_file(s.rates_file) && file.mtime_ns == s.rates_file.mtime_ns && file.ctime_ns == s.rates_file.ctime_ns && file.size == s.rates_file.size { return }
+    s.rates_file = file
+    s.rates = RatesStore.load(path) catch { e => { notes.push("$path: ${e.message()}"); RatesStore.fallback() } }
 }
 
 fn Sources.read_windows(mut s: Sources, mut notes: Vec<str>) needs { blood_ipc_sys.Ipc, std.sys.Fs } {
@@ -104,7 +120,9 @@ pub fn Sources.snapshot(s: Sources) -> Snapshot needs { std.sys.Clock } {
     let all = Vec.with_capacity<Entry>(s.apps.len() + s.threads.len() + s.windows.len() + s.clips.len() + 8)
     for list in [s.apps.view_of(), s.threads.view_of(), s.windows.view_of(), s.clips.view_of()] { for e in list { all.push(e.clone()) } }
     for e in move system_entries() { all.push(e) }
-    Snapshot.build(move all, s.usage, unix_now())
+    let built = Snapshot.build(move all, s.usage, unix_now())
+    built.rates = s.rates.clone()
+    built
 }
 
 /// Where uses are kept, or `.None` without an absolute directory to keep them in.

@@ -64,15 +64,15 @@ test "the answer stands first, and gives way when the query is no sum" {
     write(mut l, "12*(3+4)")
     let shown = l.view()
     assert l.total() == 1 && shown.rows.len() == 1 && shown.rows[0].title == "84" && shown.rows[0].tag == "Calc" && shown.hints == .Answer
-    assert l.on_key(KEY_RETURN, PLAIN, "") == .OpenAnswer && l.on_key(KEY_F1, PLAIN, "") == .OpenAnswer && l.on_key(KEY_F1 + 1, PLAIN, "") == .Idle
-    assert l.chosen(.OpenAnswer) is .Some(e) && e.action is .CopyText { text } && text == "84"
+    assert l.on_key(KEY_RETURN, PLAIN, "") == Outcome.OpenAnswer { place: 0 } && l.on_key(KEY_F1, PLAIN, "") == Outcome.OpenAnswer { place: 0 } && l.on_key(KEY_F1 + 1, PLAIN, "") == .Idle
+    assert l.chosen(.OpenAnswer { place: 0 }) is .Some(e) && e.action is .CopyText { text } && text == "84"
     write(mut l, "+")
     assert l.total() == 0 && l.on_key(KEY_RETURN, PLAIN, "") == .Idle
     // Beside other results, they keep their places after it.
     let both = Launcher.new(Snapshot.build([sample_app("Add 2+2 fast", "", ""), sample_app("Other 2+2", "", "")], blood_fff.FrecencyStore.new(), 0), "2+2", .All, 0)
     both.set_visible(2)
     assert both.total() == 3 && both.view().rows.len() == 2 && both.entry_at(0) is .None && both.entry_at(1) is .Some(_)
-    assert both.on_key(KEY_RETURN, PLAIN, "") == .OpenAnswer
+    assert both.on_key(KEY_RETURN, PLAIN, "") == Outcome.OpenAnswer { place: 0 }
     both.step(2)
     assert both.selected == 2 && both.first == 1 && both.view().rows.len() == 2
     assert both.on_key(KEY_RETURN, PLAIN, "") == Outcome.Open { entry: both.entry_at(2) ?? 99 }

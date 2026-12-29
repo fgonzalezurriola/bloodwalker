@@ -1,0 +1,478 @@
+namespace bloodwalker
+
+/// More than a full `rates.tsv` takes. A larger one is not read.
+const MAX_RATES_BYTES: u64 = 32768
+/// Lines past this many rates are not read.
+const MAX_RATES: u64 = 300
+const MAX_RATE: f64 = 1000000000000.0
+const RATES_NAME: str = "rates.tsv"
+/// Rates older than this many days are marked.
+const FRESH_DAYS: i64 = 7
+const DAY_SECS: i64 = 86400
+
+/// Longer input is no amount of money, and neither is one of more words.
+const MAX_MONEY_BYTES: u64 = 128
+const MAX_MONEY_WORDS: u64 = 5
+/// Amounts and results stay below what an `f64` holds to the cent.
+const MAX_MONEY: f64 = 10000000000000.0
+
+/// One currency that can be asked for, and the words for it. All words are in lower case, and only
+/// `symbols` may be shorter than three letters.
+struct Currency {
+    code: str
+    /// How many a euro bought on 2026-12-29, for when there is no `rates.tsv`.
+    per_euro: f64
+    /// Nobody uses its hundredths.
+    is_whole: bool = false
+    symbols: str = ""
+    /// What the money is called. Several currencies may share a name, and then the first one here has it.
+    names: str = ""
+    /// Whose it is. Next to a name, it tells which of those that share it is meant.
+    origins: str = ""
+}
+
+const EUR: u64 = 0
+const USD: u64 = 1
+const CZK: u64 = 2
+const CLP: u64 = 3
+
+const CURRENCIES: [Currency; 35] = [
+    Currency { code: "EUR", per_euro: 1.0, symbols: "€", names: "euro euros" }
+    Currency { code: "USD", per_euro: 1.0666, symbols: "$$", names: "dollar dollars dolar dolares", origins: "americano americanos american estadounidense estadounidenses" }
+    Currency { code: "CZK", per_euro: 24.54, symbols: "kč", names: "koruna korun koruny corona coronas crown crowns", origins: "checa checas checo checos czech ceska ceske ceskych" }
+    Currency { code: "CLP", per_euro: 1084.9, is_whole: true, names: "peso pesos", origins: "chileno chilenos chile chilean" }
+    Currency { code: "GBP", per_euro: 0.835, symbols: "£", names: "pound pounds libra libras", origins: "sterling esterlina esterlinas british britanica britanicas" }
+    Currency { code: "PLN", per_euro: 4.4388, symbols: "zł", names: "zloty zlotys zlote zlotych", origins: "polaco polacos polish" }
+    Currency { code: "HUF", per_euro: 365.7, is_whole: true, symbols: "ft", names: "forint forints florin florines", origins: "hungaro hungaros hungarian" }
+    Currency { code: "CHF", per_euro: 0.9236, symbols: "fr", names: "franc francs franco francos", origins: "suizo suizos swiss" }
+    Currency { code: "SEK", per_euro: 11.227, symbols: "kr", names: "krona kronor corona coronas crown crowns", origins: "sueca suecas swedish" }
+    Currency { code: "NOK", per_euro: 10.602, names: "krone kroner corona coronas crown crowns", origins: "noruega noruegas norwegian" }
+    Currency { code: "DKK", per_euro: 7.4748, names: "krone kroner corona coronas crown crowns", origins: "danesa danesas danish" }
+    Currency { code: "CAD", per_euro: 1.5323, names: "dollar dollars dolar dolares", origins: "canadiense canadienses canadian" }
+    Currency { code: "AUD", per_euro: 1.6381, names: "dollar dollars dolar dolares", origins: "australiano australianos australian" }
+    Currency { code: "NZD", per_euro: 1.9844, names: "dollar dollars dolar dolares", origins: "neozelandes neozelandeses" }
+    Currency { code: "JPY", per_euro: 173.59, is_whole: true, symbols: "¥", names: "yen yenes", origins: "japones japoneses japanese" }
+    Currency { code: "CNY", per_euro: 7.1188, names: "yuan yuanes renminbi rmb", origins: "chino chinos chinese" }
+    Currency { code: "HKD", per_euro: 8.36, names: "dollar dollars dolar dolares", origins: "hongkong" }
+    Currency { code: "SGD", per_euro: 1.3873, names: "dollar dollars dolar dolares", origins: "singapur singapore" }
+    Currency { code: "KRW", per_euro: 1420.5, is_whole: true, symbols: "₩", names: "won wones", origins: "coreano coreanos korean" }
+    Currency { code: "INR", per_euro: 99.843, symbols: "₹", names: "rupee rupees rupia rupias", origins: "india indias indian" }
+    Currency { code: "THB", per_euro: 36.335, symbols: "฿", names: "baht bahts", origins: "tailandes tailandeses thai" }
+    Currency { code: "MXN", per_euro: 21.181, names: "peso pesos", origins: "mexicano mexicanos mexican mexico" }
+    Currency { code: "BRL", per_euro: 6.0562, names: "real reales reais", origins: "brasil brasileno brasilenos brazilian" }
+    Currency { code: "ARS", per_euro: 1738.8, names: "peso pesos", origins: "argentino argentinos argentina argentine" }
+    Currency { code: "COP", per_euro: 3645.5, is_whole: true, names: "peso pesos", origins: "colombiano colombianos colombia colombian" }
+    Currency { code: "PEN", per_euro: 3.7245, names: "sol soles", origins: "peruano peruanos peruvian" }
+    Currency { code: "UYU", per_euro: 44.075, names: "peso pesos", origins: "uruguayo uruguayos uruguay uruguayan" }
+    Currency { code: "TRY", per_euro: 55.111, symbols: "₺", names: "lira liras", origins: "turca turcas turkish" }
+    Currency { code: "RON", per_euro: 5.3494, names: "leu lei", origins: "rumano rumanos romanian" }
+    Currency { code: "BGN", per_euro: 1.95583, names: "lev leva", origins: "bulgaro bulgaros bulgarian" }
+    Currency { code: "ISK", per_euro: 135.6, is_whole: true, names: "krona kronur corona coronas", origins: "islandesa islandesas icelandic" }
+    Currency { code: "ZAR", per_euro: 19.031, names: "rand rands", origins: "sudafricano sudafricanos" }
+    Currency { code: "ILS", per_euro: 3.5425, symbols: "₪", names: "shekel shekels sheqel", origins: "israeli israelies" }
+    Currency { code: "AED", per_euro: 3.917, names: "dirham dirhams", origins: "emirati" }
+    Currency { code: "SAR", per_euro: 3.9997, names: "riyal riyals", origins: "saudi" }
+]
+
+/// What an amount without a second currency is turned into: the first two that it is not in already.
+const DEFAULT_TARGETS: [u64; 4] = [EUR, CZK, CLP, USD]
+
+/// What a euro buys of each currency, and since when.
+pub struct RatesStore {
+    /// By place in `CURRENCIES`.
+    priv per_euro: Vec<f64>
+    /// Bit `i` is set when rate `i` came from the file, and not from the table above.
+    priv known: u64 = 0
+    /// The day the rates are of, such as `2026-12-29`. Empty when nobody said.
+    pub date: str = ""
+    /// Unix seconds of when the file was written, or 0 without one.
+    pub updated_at: i64 = 0
+}
+
+/// Where the rates are kept, or `.None` without an absolute directory to keep them in.
+priv fn rates_dir(session: Session) -> Option<str> {
+    if session.data_home.starts_with("/") { .Some(std.path.join(session.data_home, "bloodwalker")) } else { .None }
+}
+
+/// The rates built in.
+pub fn RatesStore.fallback() -> RatesStore { RatesStore { per_euro: [c.per_euro for c in CURRENCIES] } }
+
+/// Whether nothing came from a file.
+pub fn RatesStore.is_fallback(r: RatesStore) -> bool { r.known == 0 }
+
+priv fn is_iso_code(code: str) -> bool {
+    let bytes: [u8] = code
+    bytes.len() == 3 && bytes[0] >= 'A' && bytes[0] <= 'Z' && bytes[1] >= 'A' && bytes[1] <= 'Z' && bytes[2] >= 'A' && bytes[2] <= 'Z'
+}
+
+/// Reads `rates.tsv`: a code and what a euro buys of it on each line, and `# date=` above them. Lines
+/// that do not parse are skipped, and what no line gives keeps the rate built in. Of a file that counts
+/// from another currency than the euro, nothing is taken.
+pub fn RatesStore.parse(text: str, updated_at: i64) -> RatesStore {
+    let r = RatesStore.fallback()
+    let count: u64 = 0
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.starts_with("#") {
+            let note = line[1..].trim()
+            if note.starts_with("base=") && note != "base=EUR" { return RatesStore.fallback() }
+            if note.starts_with("date=") && day_of(note[5..].clone()) is .Some(_) { r.date = note[5..].clone() }
+            continue
+        }
+        if count == MAX_RATES { continue }
+        let cells = line.split("\t")
+        if cells.len() != 2 || !is_iso_code(cells[0]) { continue }
+        let rate = std.num.parse_f64(cells[1]) catch { std.Malformed { .. } => { continue } }
+        if !(rate.is_finite() && rate > 0.0 && rate < MAX_RATE) { continue }
+        count += 1
+        let .Some(i) = CURRENCIES.find_index({ c => c.code == cells[0] }) else { continue }
+        // A euro is a euro, whatever the file says.
+        if r.known & (1 << i) != 0 || (i == EUR && rate != 1.0) { continue }
+        r.per_euro[i] = rate
+        r.known = r.known | (1 << i)
+    }
+    if r.known & ~(1 << EUR) == 0 { return RatesStore.fallback() }
+    // The euro needs no line of its own.
+    r.known = r.known | (1 << EUR)
+    r.updated_at = updated_at
+    r
+}
+
+/// Loads the rates at `path`. A missing file gives those built in. Fails for one that is too large and
+/// for what is no regular file, none of which can make it wait.
+pub fn RatesStore.load(path: str) -> RatesStore needs { blood_ipc_sys.Ipc } fails { std.os.Errno } {
+    let read = blood_ipc_sys.read_file(path, MAX_RATES_BYTES) catch {
+        std.os.Errno { code } if code == std.os.ENOENT => { return RatesStore.fallback() }
+        _ => ?
+    }
+    RatesStore.parse(std.text.from_utf8_lossy(read.bytes), read.stat.mtime_ns / 1_000_000_000)
+}
+
+/// The day `date` names, counted from 1970.
+priv fn day_of(date: str) -> Option<i64> {
+    let parsed = try std.time.parse_date(date)
+    if parsed is .Ok(d) { .Some(std.time.days_from_civil(d)) } else { .None }
+}
+
+/// How far to trust the rate between two currencies at unix time `now`.
+fn RatesStore.origin(r: RatesStore, from: u64, to: u64, now: i64) -> str {
+    let both: u64 = (1 << from) | (1 << to)
+    if r.known & both != both { return "offline fallback" }
+    let day = day_of(r.date) ?? r.updated_at / DAY_SECS
+    let shown = if r.date.len() > 0 { r.date.clone() } else { std.time.format_date(std.time.civil_from_days(day)) }
+    if now / DAY_SECS - day > FRESH_DAYS { "$shown · stale" } else { shown }
+}
+
+@derive(Copy, Eq)
+enum WordKind { Code, Symbol, Name, Origin }
+
+/// A word for money, folded, and the currencies it may mean as bits.
+struct Alias { text: str, kind: WordKind, mask: u64 }
+
+/// What a typed word means. `is_exact` when it was spelt right.
+@derive(Copy)
+struct Meaning { kind: WordKind, mask: u64, is_exact: bool, len: u64 }
+
+/// The first currency it may mean.
+fn Meaning.currency(m: Meaning) -> u64 {
+    let i: u64 = 0
+    while m.mask & (1 << i) == 0 { i += 1 }
+    i
+}
+
+/// Every word for a currency, indexed once. The rates are apart, since they change and the words do not.
+pub struct CurrencyIndex {
+    priv aliases: Vec<Alias>
+    priv corpus: blood_fff.Corpus
+    priv scratch: blood_fff.SearchScratch
+    priv found: blood_fff.SearchResults
+}
+
+/// `word` without case and accents, as the index has it.
+priv fn fold_word(word: str) -> str {
+    let units: Vec<blood_fff.FoldUnit> = []
+    blood_fff.fold_into(word, blood_fff.MAX_QUERY_UNITS, mut units)
+    let out = ""
+    for u in units { if std.text.Char.check(u.ch) is .Some(ch) { out.push_char(ch) } }
+    out
+}
+
+pub fn CurrencyIndex.new() -> CurrencyIndex {
+    let aliases: Vec<Alias> = []
+    for i in 0..CURRENCIES.len() {
+        let c: view Currency = CURRENCIES[i]
+        for group in [(c.code.clone(), WordKind.Code), (c.symbols.clone(), .Symbol), (c.names.clone(), .Name), (c.origins.clone(), .Origin)] {
+            for word in group.0.split(" ") {
+                if word.len() == 0 { continue }
+                let text = fold_word(word)
+                if aliases.find_index({ a => a.text == text }) is .Some(at) { aliases[at].mask = aliases[at].mask | (1 << i); continue }
+                aliases.push(Alias { text, kind: group.1, mask: 1 << i })
+            }
+        }
+    }
+    let corpus = blood_fff.Corpus.build([blood_fff.IndexItem { id: a.text.clone(), title: a.text.clone() } for a in aliases])
+    CurrencyIndex { aliases, corpus, scratch: blood_fff.SearchScratch.new(), found: blood_fff.SearchResults {} }
+}
+
+fn CurrencyIndex.search(mut ix: CurrencyIndex, word: str) {
+    ix.corpus.search(word, blood_fff.SearchOptions { highlights: false }, mut ix.scratch, mut ix.found)
+}
+
+/// What `word` means when it is spelt right.
+fn CurrencyIndex.exact(mut ix: CurrencyIndex, word: str) -> Option<Meaning> {
+    ix.search(word)
+    if ix.found.matches.len() == 0 || ix.found.matches[0].class != .Exact { return .None }
+    let a: view Alias = ix.aliases[ix.found.matches[0].index]
+    .Some(Meaning { kind: a.kind, mask: a.mask, is_exact: true, len: a.text.len() })
+}
+
+/// What `word` means, spelt right or nearly so. Letters left out are found by the index, and one letter
+/// wrong, too many or out of place by comparing. Both keep the first letter, which people rarely miss.
+fn CurrencyIndex.meaning(mut ix: CurrencyIndex, word: str) -> Option<Meaning> {
+    if ix.exact(word) is .Some(m) { return .Some(m) }
+    let typed = fold_word(word)
+    if typed.len() < 3 { return .None }
+    let most: u64 = if typed.len() < 6 { 1 } else { 2 }
+    for m in ix.found.matches {
+        let a: view Alias = ix.aliases[m.index]
+        if a.kind != .Symbol && a.text.byte(0) == typed.byte(0) && a.text.len() <= typed.len() + most {
+            return .Some(Meaning { kind: a.kind, mask: a.mask, is_exact: false, len: typed.len() })
+        }
+    }
+    let near: Option<Meaning> = .None
+    for a in ix.aliases {
+        if a.kind == .Symbol || !is_one_slip(typed, a.text) { continue }
+        if near is .Some(m) {
+            // Three letters are too few to choose between two readings.
+            if typed.len() == 3 && m.mask != a.mask { return .None }
+            if m.kind == a.kind { near = .Some(Meaning { mask: m.mask | a.mask, ..m }) }
+        } else { near = .Some(Meaning { kind: a.kind, mask: a.mask, is_exact: false, len: typed.len() }) }
+    }
+    near
+}
+
+/// Whether one letter changed, added, left out or swapped with the next makes `a` of `b`, which is to
+/// say that they are at a Damerau-Levenshtein distance of one. The first letter may only be swapped.
+priv fn is_one_slip(a: str, b: str) -> bool {
+    let x: [u8] = a
+    let y: [u8] = b
+    let short = std.num.min(x.len(), y.len())
+    if std.num.max(x.len(), y.len()) - short > 1 { return false }
+    let head: u64 = 0
+    while head < short && x[head] == y[head] { head += 1 }
+    let tail: u64 = 0
+    while tail < short - head && x[x.len() - 1 - tail] == y[y.len() - 1 - tail] { tail += 1 }
+    // What is left between the two ends.
+    let from_x = x.len() - head - tail
+    let from_y = y.len() - head - tail
+    if from_x == 2 && from_y == 2 { return x[head] == y[head + 1] && x[head + 1] == y[head] }
+    head > 0 && from_x <= 1 && from_y <= 1 && from_x + from_y > 0
+}
+
+/// An amount of money, and what to turn it into. Without `to`, into what is usual.
+@derive(Copy)
+struct Exchange { amount: f64, from: u64, to: Option<u64> }
+
+priv fn is_money_sign(c: u32) -> bool { c == '$' || c == 0xA3 || c == 0xA5 || c == 0xE3F || (c >= 0x20A0 && c <= 0x20CF) }
+priv fn is_blank(c: u32) -> bool { c == ' ' || c == '\t' || c == 0xA0 || c == 0x202F }
+
+const CONNECTORS: [str; 9] = ["to", "in", "into", "a", "en", "na", "do", "v", "por"]
+
+/// Reads a number that stands alone, with thousands apart or not. The last of two different separators
+/// is the decimal one. One comma alone is too, unless three digits follow it: `12,5` but `1,250`.
+priv fn read_amount(text: str) -> Option<f64> {
+    let plain = text.replace("_", "")
+    if plain.len() == 0 || text.starts_with("_") || text.ends_with("_") || text.contains("__") { return .None }
+    let commas = plain.split(",").len() - 1
+    let dots = plain.split(".").len() - 1
+    let decimal = "."
+    if commas > 0 && dots > 0 {
+        decimal = if last_place(plain, ',') > last_place(plain, '.') { "," } else { "." }
+    } else if commas == 1 && plain.len() - last_place(plain, ',') != 4 { decimal = "," }
+    else if dots > 1 { decimal = "," }
+    let parts = plain.split(decimal)
+    if parts.len() > 2 { return .None }
+    let whole = parts[0].clone()
+    let groups = whole.split(if decimal == "." { "," } else { "." })
+    if groups.len() > 1 {
+        if groups[0].len() == 0 || groups[0].len() > 3 { return .None }
+        for i in 1..groups.len() { if groups[i].len() != 3 { return .None } }
+        whole = std.text.join(groups, "")
+    }
+    if whole.len() == 0 { whole = "0" }
+    let digits = if parts.len() == 2 { "$whole.${parts[1]}" } else { whole }
+    let bytes: [u8] = digits
+    for b in bytes { if !is_digit(b) && b != '.' { return .None } }
+    if digits.ends_with(".") { return .None }
+    let value = try std.num.parse_f64(digits)
+    if value is .Ok(v) { .Some(v) } else { .None }
+}
+
+priv fn last_place(text: str, b: u8) -> u64 {
+    let i = text.len()
+    while i > 0 && text.byte(i - 1) != b { i -= 1 }
+    i.saturating_sub(1)
+}
+
+/// Where the parenthesis that opens `text` closes.
+priv fn closing_place(text: str) -> Option<u64> {
+    let depth: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '(' { depth += 1 }
+        if text.byte(i) == ')' { depth -= 1; if depth == 0 { return .Some(i) } }
+    }
+    .None
+}
+
+/// Splits what follows an amount into words, with `>` for any arrow. `.None` when there is anything that
+/// cannot be about money.
+priv fn money_words(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let word = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        let next: u8 = if at + 1 < text.len() { text.byte(at + 1) } else { 0 }
+        at += d.len
+        let is_arrow = d.c == '>' || d.c == 0x2192 || d.c == 0x21D2 || ((d.c == '-' || d.c == '=') && next == '>')
+        if !is_arrow && !is_blank(d.c) && !is_money_sign(d.c) {
+            if !(d.c < 128 && is_letter(d.c.to_u8())) && d.c < 0xC0 { return .None }
+            word.push_char(d.c)
+            continue
+        }
+        if word.len() > 0 { out.push(std.mem.take(mut word)) }
+        if is_arrow { if d.c == '-' || d.c == '=' { at += 1 }; out.push(">") }
+        if is_money_sign(d.c) { let sign = ""; sign.push_char(d.c); out.push(sign) }
+    }
+    if word.len() > 0 { out.push(word) }
+    if out.len() > MAX_MONEY_WORDS { .None } else { .Some(out) }
+}
+
+/// Reads `500 czk to eur` and everything like it. Names nearly spelt right count only where there are two
+/// currencies, since then there is little else that the text can be.
+fn CurrencyIndex.read(mut ix: CurrencyIndex, typed: str) -> Option<Exchange> {
+    let text = typed.trim()
+    if text.starts_with("=") { text = text[1..].trim() }
+    if text.len() == 0 || text.len() > MAX_MONEY_BYTES { return .None }
+    let parts: Vec<Meaning> = []
+    let sign = std.text.decode_char(text, 0)
+    if is_money_sign(sign.c) {
+        let .Some(m) = ix.exact(text[0..sign.len].clone()) else { return .None }
+        parts.push(m)
+        text = text[sign.len..].trim_start()
+    }
+    // First the amount, which is worked out when it stands in parentheses.
+    let end: u64 = 0
+    let amount = 0.0
+    if text.starts_with("(") {
+        let .Some(close) = closing_place(text) else { return .None }
+        end = close + 1
+        let worked = try evaluate(text[0..end].clone())
+        let .Ok(sum) = worked else { return .None }
+        amount = sum.value
+    } else {
+        while end < text.len() && (is_digit(text.byte(end)) || text.byte(end) == '.' || text.byte(end) == ',' || text.byte(end) == '_') { end += 1 }
+        let .Some(n) = read_amount(text[0..end].clone()) else { return .None }
+        amount = n
+    }
+    let rest = text[end..].clone()
+    let .Some(words) = money_words(rest) else { return .None }
+    // `1.5k czk`, and `5keur` too, though not the `k` of `500kč`.
+    if words.len() > 0 && rest.starts_with(words[0]) && ix.exact(words[0]) is .None {
+        let by: f64 = match words[0].byte(0) { 'k' | 'K' => 1000.0, 'm' | 'M' => 1000000.0, _ => 0.0 }
+        let left = if by > 0.0 { words[0][1..].clone() } else { "" }
+        if by > 0.0 && (left.len() == 0 || ix.exact(left) is .Some(_)) {
+            amount *= by
+            words[0] = left
+        }
+    }
+    if !(amount > 0.0 && amount < MAX_MONEY) { return .None }
+    // Then the currencies, and where one side ends when a word or an arrow says so.
+    let border: Option<u64> = .None
+    for w in words {
+        if w.len() == 0 { continue }
+        let lower = std.text.ascii_lower_str(w)
+        if w == ">" || CONNECTORS.any({ c => c == lower }) {
+            if parts.len() == 0 || border is .Some(_) { return .None }
+            border = .Some(parts.len())
+            continue
+        }
+        let .Some(m) = ix.meaning(w) else { return .None }
+        parts.push(m)
+    }
+    if parts.len() == 0 { return .None }
+    let at: u64 = 0
+    let from = take_side(parts, mut at, border ?? parts.len())
+    if border is .Some(b) && at != b { return .None }
+    if at == parts.len() { return if from.is_exact { .Some(Exchange { amount, from: from.currency(), to: .None }) } else { .None } }
+    let to = take_side(parts, mut at, parts.len())
+    if at != parts.len() { return .None }
+    // Two guesses at once need more letters to go by.
+    if !from.is_exact && !to.is_exact && (from.len < 4 || to.len < 4) { return .None }
+    if from.currency() != to.currency() { return .Some(Exchange { amount, from: from.currency(), to: .Some(to.currency()) }) }
+    // `$50 usd` says the same thing twice.
+    if border is .None && from.is_exact && to.is_exact { .Some(Exchange { amount, from: from.currency(), to: .None }) } else { .None }
+}
+
+/// Takes one currency off `parts`: a word, or a name and whose it is, as in `pesos mexicanos`.
+priv fn take_side(parts: Vec<Meaning>, mut at: u64, end: u64) -> Meaning {
+    let one = parts[at]
+    at += 1
+    if at >= end { return one }
+    let two = parts[at]
+    let is_pair = (one.kind == .Name && two.kind == .Origin) || (one.kind == .Origin && two.kind == .Name)
+    if !is_pair || one.mask & two.mask == 0 { return one }
+    at += 1
+    Meaning { kind: .Name, mask: one.mask & two.mask, is_exact: one.is_exact && two.is_exact, len: one.len + two.len }
+}
+
+/// `digits` with commas between the thousands.
+priv fn with_commas(digits: str) -> str {
+    let end = std.bytes.find_byte(digits, 0, digits.len(), '.')
+    let out = ""
+    for i in 0..end {
+        if i > 0 && (end - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out.push(digits[end..])
+    out
+}
+
+/// `value` as money of currency `i`, without commas. Less than a cent keeps its first two digits.
+priv fn show_money(value: f64, i: u64) -> str {
+    if value < 0.1 { return trim_zeros(std.text.fmt_f64_fixed(value, std.num.clamp(1 - std.f64.floor(std.f64.log10(value)).to_i64(), 2, 17).to_u64())) }
+    std.text.fmt_f64_fixed(value, if CURRENCIES[i].is_whole && value >= 10.0 { 0 } else { 2 })
+}
+
+/// One conversion as an entry, or `.None` for one too large or too small to show.
+priv fn exchange_entry(x: Exchange, to: u64, rates: RatesStore, now: i64) -> Option<Entry> {
+    let rate = rates.per_euro[to] / rates.per_euro[x.from]
+    let value = x.amount * rate
+    if !(value.is_finite() && value > 0.000000001 && value < MAX_MONEY * 1000.0) { return .None }
+    let source: view str = CURRENCIES[x.from].code
+    let target: view str = CURRENCIES[to].code
+    // The way round that gives a number people know.
+    let is_up = rate >= 1.0
+    let shown = if is_up { rate } else { 1.0 / rate }
+    let per = with_commas(trim_zeros(std.text.fmt_f64_fixed(shown, if shown < 100.0 { 4 } else { 2 })))
+    let pair = if is_up { "1 $source = $per $target" } else { "1 $target = $per $source" }
+    let given = with_commas(trim_zeros(std.text.fmt_f64_fixed(x.amount, if x.amount < 0.01 { 8 } else { 4 })))
+    let text = show_money(value, to)
+    .Some(Entry {
+        id: "fx:$source:$target", kind: .Calc, title: "${with_commas(text)} $target"
+        subtitle: "$given $source · $pair · ${rates.origin(x.from, to, now)}", action: .CopyText { text }
+    })
+}
+
+/// The entries that answer `typed` when it is an amount of money, best first. Nothing for anything else.
+pub fn CurrencyIndex.entries(mut ix: CurrencyIndex, typed: str, mode: Mode, rates: RatesStore, now: i64) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    if mode != .All && mode != .Calc { return out }
+    let .Some(x) = ix.read(typed) else { return out }
+    let targets: Vec<u64> = []
+    if x.to is .Some(to) { targets.push(to) } else {
+        for t in DEFAULT_TARGETS { if t != x.from && targets.len() < 2 { targets.push(t) } }
+    }
+    for to in targets { if exchange_entry(x, to, rates, now) is .Some(e) { out.push(e) } }
+    out
+}

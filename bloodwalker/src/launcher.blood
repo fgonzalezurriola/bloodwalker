@@ -29,8 +29,8 @@ pub enum Outcome {
     Close
     /// Activate the entry at this place in the snapshot.
     Open { entry: u64 }
-    /// Activate `Launcher.answer`.
-    OpenAnswer
+    /// Activate the entry at this place in `Launcher.answers`.
+    OpenAnswer { place: u64 }
     /// Pin the clip at this place in the snapshot, or let it go.
     Pin { entry: u64 }
     /// Forget the clip at this place in the snapshot.
@@ -44,8 +44,9 @@ pub struct Launcher {
     pub mode: Mode = .All
     /// Unix seconds, for telling how old things are.
     pub now: i64 = 0
-    /// What the query comes to, when it is a sum. It stands before every other result.
-    pub answer: Option<Entry> = .None
+    /// What the query comes to, when it is a sum or an amount of money. They stand before every other
+    /// result.
+    pub answers: Vec<Entry> = []
     /// The chosen result, from 0 at the best.
     pub selected: u64 = 0
     /// The first result in view.
@@ -59,13 +60,14 @@ pub struct Launcher {
     priv is_chosen: bool = false
     priv found: blood_fff.SearchResults = blood_fff.SearchResults {}
     priv scratch: blood_fff.SearchScratch
+    priv currencies: CurrencyIndex
     priv limit: u64 = blood_fff.DEFAULT_LIMIT
     /// Wheel movement that has not yet made a row, in 120ths of a step.
     priv scroll: i64 = 0
 }
 
 pub fn Launcher.new(move snapshot: Snapshot, query: str, mode: Mode, now: i64) -> Launcher {
-    let l = Launcher { snapshot, query: query.clone(), mode, now, scratch: blood_fff.SearchScratch.new() }
+    let l = Launcher { snapshot, query: query.clone(), mode, now, scratch: blood_fff.SearchScratch.new(), currencies: CurrencyIndex.new() }
     l.search()
     l
 }
@@ -110,7 +112,7 @@ fn Launcher.place_of(l: Launcher, id: str) -> Option<u64> {
 fn Launcher.is_at(l: Launcher, place: u64, id: str) -> bool { l.entry_at(place) is .Some(i) && l.snapshot.entries[i].id == id }
 
 /// How many results stand before those found.
-fn Launcher.lead(l: Launcher) -> u64 { if l.answer is .Some(_) { 1 } else { 0 } }
+fn Launcher.lead(l: Launcher) -> u64 { l.answers.len() }
 
 /// How many results have been ranked, and so can be shown.
 fn Launcher.ranked(l: Launcher) -> u64 { l.lead() + l.found.matches.len() }
@@ -118,7 +120,7 @@ fn Launcher.ranked(l: Launcher) -> u64 { l.lead() + l.found.matches.len() }
 /// How many results there are, in view or not.
 pub fn Launcher.total(l: Launcher) -> u64 { l.lead() + l.found.total }
 
-/// The place in the snapshot of result `place`. `.None` past the end, and for the answer.
+/// The place in the snapshot of result `place`. `.None` past the end, and for an answer.
 pub fn Launcher.entry_at(l: Launcher, place: u64) -> Option<u64> {
     if place < l.lead() || place >= l.ranked() { return .None }
     .Some(l.found.matches[place - l.lead()].index)
@@ -128,7 +130,7 @@ pub fn Launcher.entry_at(l: Launcher, place: u64) -> Option<u64> {
 pub fn Launcher.chosen(l: Launcher, o: Outcome) -> Option<Entry> {
     match o {
         .Open { entry } => .Some(l.snapshot.entries[entry].clone())
-        .OpenAnswer => l.answer.clone()
+        .OpenAnswer { place } => l.answers.get_cloned(place)
         _ => .None
     }
 }
@@ -138,7 +140,9 @@ pub fn Launcher.is_clipboard(l: Launcher) -> bool { route_query(l.query, l.mode)
 
 fn Launcher.search(mut l: Launcher) {
     let route = route_query(l.query, l.mode)
-    l.answer = if route.calc == .No { .None } else { calc_entry(route.text, route.calc == .Yes) }
+    // Money before sums: `2m clp` is no product, and `$$50 eur` no window.
+    l.answers = l.currencies.entries(l.query, l.mode, l.snapshot.rates, l.now)
+    if l.answers.len() == 0 && route.calc != .No && calc_entry(route.text, route.calc == .Yes) is .Some(sum) { l.answers.push(sum) }
     l.snapshot.corpus.search(route.text, blood_fff.SearchOptions { limit: l.limit, kinds: route.kinds }, mut l.scratch, mut l.found)
 }
 
@@ -279,7 +283,7 @@ fn Launcher.on_clip(mut l: Launcher, is_pin: bool) -> Outcome {
 
 /// Activates result `place`, or asks first when that cannot be undone. Only Enter answers.
 fn Launcher.open(mut l: Launcher, place: u64) -> Outcome {
-    if place < l.lead() { return .OpenAnswer }
+    if place < l.lead() { return .OpenAnswer { place } }
     let .Some(entry) = l.entry_at(place) else { return .Idle }
     if l.snapshot.entries[entry].confirm.len() == 0 { return .Open { entry } }
     l.selected = place
@@ -347,10 +351,10 @@ pub fn Launcher.view(l: Launcher) -> blood_ui.LauncherView {
             .Apps => "Search apps..."
             .T3 => "Search T3 threads..."
             .Windows => "Search windows..."
-            .Calc => "Type a sum, such as 12 * (3 + 4)..."
+            .Calc => "Type a sum, or 500 czk to eur..."
             .Clipboard => "Search clipboard history..."
         }
-        hints: if is_clipboard { .Clipboard } else if l.answer is .Some(_) && l.selected == 0 { .Answer } else { .Open }
+        hints: if is_clipboard { .Clipboard } else if l.selected < l.lead() { .Answer } else { .Open }
         empty: l.empty_text()
         confirm
     }
@@ -366,7 +370,8 @@ priv fn subtitle_of(e: Entry, now: i64) -> str {
 priv fn system_icon(name: str) -> blood_ui.Icon { match name { "lock" => .Lock, "overview" => .Overview, "reload" => .Reload, _ => .System } }
 
 fn Launcher.row(l: Launcher, place: u64) -> blood_ui.RowView {
-    if place < l.lead() && l.answer is .Some(a) {
+    if place < l.lead() {
+        let a: view Entry = l.answers[place]
         return blood_ui.RowView { title: a.title.clone(), subtitle: a.subtitle.clone(), icon: .Calculator, tag: "Calc" }
     }
     let i = place - l.lead()

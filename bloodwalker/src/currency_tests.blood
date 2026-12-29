@@ -1,0 +1,191 @@
+namespace bloodwalker
+
+/// The answers to `typed`, with the made-up rates.
+priv fn money_in(typed: str, mode: Mode) -> Vec<Entry> {
+    let ix = CurrencyIndex.new()
+    ix.entries(typed, mode, sample_rates(), SAMPLE_NOW)
+}
+
+/// The titles of the answers to `typed`, with bars between them.
+priv fn money_of(typed: str) -> str { std.text.join([e.title.clone() for e in money_in(typed, .All)], " | ") }
+
+test "money: an amount and two currencies, however they are put" {
+    for typed in [
+        "500 czk eur", "500 czk to eur", "500 czk a eur", "500 czk en eur", "500 czk in eur", "500 czk -> eur", "500 CZK EUR", "  500   czk  eur  "
+        "500czk eur", "500czk a eur", "500czk->eur", "500czk→eur", "500czk=>eur", "500kč eur", "500Kč €", "500 kc eur", "=500 czk eur", "= 500czk eur"
+        "0.5k czk eur", "500.00 czk eur", "(200+300) czk eur", "500 coronas checas a euros", "500 korun na eur", "500 czech crowns to euro"
+    ] {
+        assert money_of(typed) == "19.86 EUR"
+    }
+    let e = money_in("500czk eur", .All)[0].clone()
+    assert e.subtitle == "500 CZK · 1 EUR = 25.18 CZK · 2027-01-15" && e.kind == .Calc && e.action is .CopyText { text } && text == "19.86"
+}
+
+test "money: signs, sizes and separators" {
+    let cases = [
+        ("$$50 clp", "49,688 CLP"), ("$$50 to eur", "47.98 EUR"), ("50$$ eur", "47.98 EUR"), ("€20 czk", "503.60 CZK"), ("£100 eur", "120.48 EUR"), ("€2 ¥", "325 JPY")
+        ("50 eur clp", "51,775 CLP"), ("1.5k czk eur", "59.57 EUR"), ("2m clp eur", "1,931.43 EUR"), ("5kczk eur", "198.57 EUR")
+        ("1,250.50 usd clp", "1,242,699 CLP"), ("1.250,50 usd clp", "1,242,699 CLP"), ("1_000 czk eur", "39.71 EUR"), ("1,000 czk eur", "39.71 EUR")
+        ("12,5 eur czk", "314.75 CZK"), ("1.000.000 clp eur", "965.72 EUR"), (".5 eur czk", "12.59 CZK"), ("(20+5) eur czk", "629.50 CZK")
+        ("1 clp eur", "0.00097 EUR"), ("10 clp eur", "0.0097 EUR"), ("5 clp huf", "1.98 HUF"), ("1 eur usd", "1.04 USD")
+    ]
+    for c in cases { if money_of(c.0) != c.1 { dbg("${c.0}: ${money_of(c.0)}") }; assert money_of(c.0) == c.1 }
+    assert money_in("1,250.50 usd clp", .All)[0].subtitle == "1,250.5 USD · 1 USD = 993.76 CLP · 2027-01-15"
+    // What is copied has no commas.
+    assert money_in("50 eur clp", .All)[0].action is .CopyText { text } && text == "51775"
+}
+
+test "money: names in three languages, and slips of the finger" {
+    let cases = [
+        ("500 cornas a eur", "19.86 EUR"), ("500 cornoas eur", "19.86 EUR"), ("100 dolres clp", "99,376 CLP"), ("100 doalres clp", "99,376 CLP")
+        ("200 euors czk", "5,036.00 CZK"), ("200 ueros czk", "5,036.00 CZK"), ("1000 coronas pesos", "41,124 CLP"), ("500 czl eur", "19.86 EUR")
+        ("1000 pso eur", "0.97 EUR"), ("1000 pesos chielnos eur", "0.97 EUR"), ("100 dólares pesos", "99,376 CLP"), ("10 libras euros", "12.05 EUR")
+        ("20 euors coronsa", "503.60 CZK"), ("1000 zł eur", "234.19 EUR"), ("1000 złotych eur", "234.19 EUR"), ("4100 ft eur", "10.00 EUR")
+    ]
+    for c in cases { if money_of(c.0) != c.1 { dbg("${c.0}: ${money_of(c.0)}") }; assert money_of(c.0) == c.1 }
+    // A name that several share goes by whose it is.
+    for c in [("100 pesos eur", "CLP"), ("100 pesos mexicanos eur", "MXN"), ("100 mexican pesos eur", "MXN"), ("100 dolares canadienses eur", "CAD"), ("100 coronas suecas eur", "SEK"), ("100 krone eur", "NOK"), ("100 danish krone eur", "DKK")] {
+        assert money_in(c.0, .All)[0].id == "fx:${c.1}:EUR"
+    }
+    assert money_in("100 eur pesos argentinos", .All)[0].id == "fx:EUR:ARS"
+    // Two guesses from three letters each are too little to go by.
+    assert money_of("500 czl usf") == ""
+}
+
+test "every currency is found by its code, and by its own words alone" {
+    let ix = CurrencyIndex.new()
+    for i in 0..CURRENCIES.len() {
+        let c: view Currency = CURRENCIES[i]
+        assert ix.exact(c.code) is .Some(m) && m.mask == 1 << i
+        for w in "${c.symbols} ${c.origins}".trim().split(" ") { if w.len() > 0 { assert ix.exact(w) is .Some(m) && m.mask == 1 << i } }
+        for w in c.names.split(" ") { assert ix.exact(w) is .Some(m) && m.mask & (1 << i) != 0 }
+    }
+    for t in DEFAULT_TARGETS { assert ["EUR", "CZK", "CLP", "USD"].any({ code => code == CURRENCIES[t].code }) }
+}
+
+test "money: one currency goes to the two usual ones, and only when spelt right" {
+    let cases = [
+        ("500czk", "19.86 EUR | 20,562 CLP"), ("500 coronas", "19.86 EUR | 20,562 CLP"), ("20 eur", "503.60 CZK | 20,710 CLP"), ("€20", "503.60 CZK | 20,710 CLP")
+        ("$$50", "47.98 EUR | 1,208.25 CZK"), ("$$50 usd", "47.98 EUR | 1,208.25 CZK"), ("20000 clp", "19.31 EUR | 486.34 CZK"), ("500 czk to", "19.86 EUR | 20,562 CLP")
+    ]
+    for c in cases { if money_of(c.0) != c.1 { dbg("${c.0}: ${money_of(c.0)}") }; assert money_of(c.0) == c.1 }
+    for typed in ["500 cornas", "500czl", "100 dolres", "20 eu"] { assert money_of(typed) == "" }
+}
+
+test "what is not about money is left alone" {
+    for typed in [
+        "", " ", "=", "500", "1password", "3d", "3d blender", "2fa", "4k", "7zip", "firefox", "2026", "8080", "100%", "2m", "1.5k", "$$", "€", "$$firefox", "eur", "czk eur"
+        "2+2", "2pi", "(7)", "500 czk eur usd", "500 czk firefox", "500 to eur", "500 to", "500 czk to to eur", "500 czk eur!", "2 eur + 3", "1.2.3 eur", "1,25,3 eur", "5. eur"
+        "0 eur", "-5 eur", "1__0 eur", "_1 eur", "(1/0) eur", "(2 eur", "99999999999999999 eur", "3 days left", "2 euro truck simulator", "1/2 eur"
+        "2 a", "7 days to die", "24h", "5 app", "2 usb eur stick"
+    ] {
+        if money_of(typed) != "" { dbg("$typed: ${money_of(typed)}") }
+        assert money_of(typed) == ""
+    }
+    assert money_of("9".repeat(200)) == "" && money_of("5 ${"czk ".repeat(100)}") == ""
+    // Only where everything is looked for, and among sums.
+    for mode in [Mode.Apps, .T3, .Windows, .Clipboard] { assert money_in("500 czk eur", mode).len() == 0 }
+    assert money_in("500 czk eur", .Calc).len() == 1
+}
+
+test "one slip" {
+    for c in [("euors", "euros"), ("doalres", "dolares"), ("czl", "czk"), ("euro", "euros"), ("euross", "euros"), ("ueros", "euros")] { assert is_one_slip(c.0, c.1) && is_one_slip(c.1, c.0) }
+    for c in [("euros", "euros"), ("euro", "pesos"), ("usd", "eur"), ("zuros", "euros"), ("eruso", "euros"), ("euroses", "euros"), ("", ""), ("a", "")] { assert !is_one_slip(c.0, c.1) }
+}
+
+test "the rates file: damage, odd rates and limits" {
+    let r = RatesStore.parse("# bloodwalker rates v1\r\n# date=2026-12-29\r\n# source=x\n# base=EUR\nEUR\t1.0\r\nUSD\t2\r\nCZK\t-1\nCLP\tnan\nGBP\tinf\nPLN\t0\nHUF\t1e12\nCHF\tx\nsek\t5\nNOKK\t5\nDKK 5\nCAD\t5\t6\nUSD\t3\nXYZ\t7\n\n\t\nJPY\t1e2", 77)
+    assert r.date == "2026-12-29" && r.updated_at == 77 && !r.is_fallback()
+    assert r.per_euro[USD] == 2.0 && r.per_euro[CZK] == CURRENCIES[CZK].per_euro
+    assert [CURRENCIES[i].code.clone() for i in 0..CURRENCIES.len() if r.known & (1 << i) != 0] == ["EUR", "USD", "JPY"]
+    // Nothing that can be used.
+    for bad in ["", "# date=2026-12-29\n", "EUR\t1\n", "XYZ\t2\n", "# base=USD\nUSD\t1\nCZK\t20\n", "\u{0}\u{1}\t\t\n"] {
+        let none = RatesStore.parse(bad, 77)
+        assert none.is_fallback() && none.date == "" && none.updated_at == 0
+    }
+    assert RatesStore.parse("EUR\t2\nUSD\t2", 0).per_euro[EUR] == 1.0
+    for bad in ["2026-13-01", "2026-02-30", "soon", "2026-12-29\tx"] { assert RatesStore.parse("# date=$bad\nUSD\t2", 5).date == "" }
+    // Past the limit nothing more is read.
+    assert RatesStore.parse("${"XYZ\t1\n".repeat(MAX_RATES - 1)}USD\t2\nCZK\t3", 0).known == (1 << EUR) | (1 << USD)
+}
+
+test "how old the rates are is told" {
+    let day = day_of("2026-12-29") ?? 0
+    let r = RatesStore.parse("# date=2026-12-29\nUSD\t2\n", 5)
+    let tail = "1 EUR · 1 EUR = 2 USD · "
+    let ix = CurrencyIndex.new()
+    let cases = [(day, "2026-12-29"), (day - 3, "2026-12-29"), (day + 7, "2026-12-29"), (day + 8, "2026-12-29 · stale")]
+    for c in cases { assert ix.entries("1 eur usd", .All, r, c.0 * 86400 + 86399)[0].subtitle == "$tail${c.1}" }
+    // Without a date the file's own counts.
+    let undated = RatesStore.parse("USD\t2\n", day * 86400)
+    assert ix.entries("1 eur usd", .All, undated, day * 86400)[0].subtitle == "${tail}2026-12-29"
+    assert ix.entries("1 eur usd", .All, undated, (day + 9) * 86400)[0].subtitle == "${tail}2026-12-29 · stale"
+    // One rate of the two built in is enough to say so.
+    assert ix.entries("1 eur czk", .All, r, 0)[0].subtitle.ends_with(" · offline fallback")
+    assert ix.entries("1 eur usd", .All, RatesStore.fallback(), 0)[0].subtitle == "1 EUR · 1 EUR = 1.0666 USD · offline fallback"
+}
+
+test "rates are read from disk, and again when their file changes" {
+    provide { LiveSeat } {
+        let t = std.r#test.TempDir.with_prefix("bw-rates")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let session = Session { data_home: t.path().clone() }
+        let path = t.join("bloodwalker/rates.tsv")?
+        assert RatesStore.load(path)?.is_fallback()
+        std.sys.Fs.make_dir_all(t.join("bloodwalker")?)?
+        let s = Sources.new(session)
+        defer Sources.close(move s)
+        assert s.refresh(ProviderKind.Calc.bit()).len() == 0 && s.snapshot().rates.is_fallback()
+        write_private(path, "# date=2026-12-28\nUSD\t2\n")?
+        // Whatever was asked for.
+        assert s.refresh(0).len() == 0 && s.snapshot().rates.date == "2026-12-28" && s.snapshot().rates.updated_at > 0
+        write_private(path, "# date=2026-12-29\nUSD\t3\n")?
+        s.refresh(ProviderKind.Calc.bit())
+        assert s.snapshot().rates.date == "2026-12-29" && s.snapshot().rates.per_euro[USD] == 3.0
+        // Too large, it is told once and not taken.
+        write_private(path, "# date=2026-12-29\nUSD\t3\n${"#".repeat(MAX_RATES_BYTES)}")?
+        assert (try RatesStore.load(path)).is_err()
+        assert s.refresh(0).len() == 1 && s.refresh(0).len() == 0 && s.snapshot().rates.is_fallback()
+        // Neither is what is no file.
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.create_dir(path)?
+        assert (try RatesStore.load(path)).is_err() && s.refresh(0).len() == 1 && s.snapshot().rates.is_fallback()
+        // Converting is no use of anything.
+        assert record_use(money_in("500czk eur", .All)[0], session) is .None && !std.sys.Fs.exists(t.join("bloodwalker/frecency.tsv")?)?
+    }
+}
+
+test "money stands first in the launcher, and is copied" {
+    let l = Launcher.new(sample_snapshot(), "", .All, SAMPLE_NOW)
+    l.set_visible(7)
+    write(mut l, "500czk")
+    let shown = l.view()
+    assert [r.title.clone() for r in shown.rows] == ["19.86 EUR", "20,562 CLP"] && shown.rows[0].tag == "Calc" && shown.hints == .Answer
+    assert l.on_key(KEY_RETURN, PLAIN, "") == Outcome.OpenAnswer { place: 0 } && l.on_key(KEY_F1 + 1, PLAIN, "") == Outcome.OpenAnswer { place: 1 }
+    assert l.chosen(.OpenAnswer { place: 1 }) is .Some(e) && e.action is .CopyText { text } && text == "20562"
+    l.step(1)
+    assert l.view().hints == .Answer && l.on_key(KEY_RETURN, PLAIN, "") == Outcome.OpenAnswer { place: 1 }
+    // Newer rates leave the choice where it was.
+    l.replace(sample_snapshot(), SAMPLE_NOW)
+    assert l.selected == 1 && l.total() == 2
+    write(mut l, " eur")
+    assert l.total() == 1 && l.selected == 0
+    // Ahead of the windows that the sign asks for.
+    let both = Launcher.new(Snapshot.build([sample_window(1, "50 clp", "x")], blood_fff.FrecencyStore.new(), 0), "$$50 clp", .All, 0)
+    both.set_visible(7)
+    assert both.total() == 2 && both.view().rows[0].title.ends_with(" CLP") && both.entry_at(1) is .Some(_)
+    // Sums go on as before.
+    for c in [("=2m clp eur", "1,931.43 EUR"), ("=2+2", "4"), ("2*3", "6")] {
+        let one = Launcher.new(sample_snapshot(), c.0, .All, SAMPLE_NOW)
+        one.set_visible(7)
+        assert one.view().rows[0].title == c.1
+    }
+}
+
+test "a still of a conversion repeats exactly" {
+    provide { Screen } {
+        let a = render_still(sample_snapshot(), "500czk eur", StillOptions { now: SAMPLE_NOW }, Session {})?
+        let b = render_still(sample_snapshot(), "500czk eur", StillOptions { now: SAMPLE_NOW }, Session {})?
+        assert a.hash == b.hash && a.hash != render_still(sample_snapshot(), "501czk eur", StillOptions { now: SAMPLE_NOW }, Session {})?.hash
+    }
+}

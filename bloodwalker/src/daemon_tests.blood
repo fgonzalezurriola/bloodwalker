@@ -46,7 +46,7 @@ test "the daemon answers, follows the files and leaves nothing behind" {
                     if answer != c.1 { bad.push("${c.0}: $answer") }
                 }
                 let stats = told(session, "stats")
-                for part in ["\"visible\":false", "\"connected\":false", "\"clipboard\":0", "\"rss_kib\":"] { if !stats.contains(part) { bad.push(stats.clone()) } }
+                for part in ["\"visible\":false", "\"connected\":false", "\"clipboard\":0", "\"rates\":\"fallback\"", "\"rss_kib\":"] { if !stats.contains(part) { bad.push(stats.clone()) } }
                 // The first clip makes the directory, which nobody could watch before.
                 let dir = std.path.join(session.data_home, "bloodwalker/clipboard")
                 if (try ingest_clip(dir, "text/plain", "one", 1)).is_err() { bad.push("no clip") }
@@ -56,6 +56,9 @@ test "the daemon answers, follows the files and leaves nothing behind" {
                 std.sys.Clock.sleep(std.time.millis(50))
                 if (try ingest_clip(dir, "text/plain", "two", 2)).is_err() { bad.push("no clip") }
                 if !comes_to(session, "stats", "\"clipboard\":2") { bad.push("two clips") }
+                // The rates are watched too, in the directory above.
+                if (try write_private(std.path.join(session.data_home, "bloodwalker/rates.tsv"), "# date=2026-12-29\nUSD\t2\n")).is_err() { bad.push("no rates") }
+                if !comes_to(session, "stats", "\"rates\":\"2026-12-29\"") { bad.push("rates") }
                 if told(session, "quit") != "ok" { bad.push("quit") }
                 bad
             }

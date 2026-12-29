@@ -48,6 +48,18 @@ priv fn sample_clip(n: u64, age: i64, is_pinned: bool, text: str) -> Entry {
     e
 }
 
+/// Made-up rates, of the day that the made-up entries are seen on.
+pub fn sample_rates() -> RatesStore {
+    RatesStore.parse("# date=2027-01-15\n# base=EUR\nUSD\t1.042\nCZK\t25.18\nCLP\t1035.5\nGBP\t0.83\nPLN\t4.27\nHUF\t410\nJPY\t162.5\n", SAMPLE_NOW)
+}
+
+/// Everything made up, indexed.
+pub fn sample_snapshot() -> Snapshot {
+    let s = Snapshot.build(all_samples(), blood_fff.FrecencyStore.new(), SAMPLE_NOW)
+    s.rates = sample_rates()
+    s
+}
+
 /// A made-up clipboard, with one picture that cannot be read.
 pub fn sample_clips() -> Vec<Entry> {
     let image = Entry {

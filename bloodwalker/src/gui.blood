@@ -138,7 +138,7 @@ priv fn run_window(mut w: blood_wayland.LayerWindow, mut r: blood_ui.Renderer, m
                     l.replace(gather(), unix_now())
                     w.request_frame()
                 }
-                .Open { .. } | .OpenAnswer => {
+                .Open { .. } | .OpenAnswer { .. } => {
                     let .Some(entry) = l.chosen(outcome) else { continue }
                     let prepared = try prepare(entry, t3_bin, session)
                     match move prepared {

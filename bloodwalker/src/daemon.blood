@@ -163,6 +163,8 @@ linear struct Stage {
     /// The watched directories of applications.
     app_watches: Vec<(str, i32)>
     clip_watch: i32
+    /// Of the directory that `rates.tsv` is in.
+    rates_watch: i32
     busy: blood_ipc_sys.Deadline
     began_ns: u64
     is_over: bool
@@ -187,7 +189,7 @@ fn Stage.open(session: Session, t3_bin: str) -> Stage needs { Seat } fails { Dae
         counts: Counts {}, meter: Meter {}, has_news: false, wanted: .None, job: .None, job_limit: now, turn: 0
         retry: .Some(now), retry_ms: FIRST_RETRY_MS, dirty: 0, settle: now
         idle: blood_ipc_sys.Deadline.after_ms(IDLE_MS), idle_rounds: 0
-        app_watches: [], clip_watch: -1, busy: now, began_ns: std.perf.now_ns(), is_over: false
+        app_watches: [], clip_watch: -1, rates_watch: -1, busy: now, began_ns: std.perf.now_ns(), is_over: false
     }
 }
 
@@ -311,7 +313,7 @@ fn Stage.take_event(mut s: Stage, e: blood_wayland.WindowEvent, at: u64, lines: 
         .Redraw => {}
         .Cut => s.window.reset_compose()
         .Close => { s.hide(); return }
-        .Open { .. } | .OpenAnswer => { s.choose(outcome, lines); return }
+        .Open { .. } | .OpenAnswer { .. } => { s.choose(outcome, lines); return }
         .Pin { entry } => if s.clip_at(entry) is .Some(id) { s.ask(lines, .Pin { id }) }
         .Delete { entry } => if s.clip_at(entry) is .Some(id) { s.ask(lines, .Delete { id }) }
     }
@@ -361,6 +363,7 @@ fn Stage.take_news(mut s: Stage, move n: News, lines: Lines) needs { Seat } {
     s.has_news = true
     s.watch_apps(n.app_dirs, lines)
     s.watch_clips()
+    s.watch_rates()
     let News { snapshot, problem, .. } = move n
     s.launcher.replace(snapshot, unix_now())
     if s.is_visible() {
@@ -393,6 +396,14 @@ fn Stage.watch_clips(mut s: Stage) needs { Seat } {
     s.mark(ProviderKind.Clipboard.bit())
 }
 
+/// The directory comes to be with whatever is kept first.
+fn Stage.watch_rates(mut s: Stage) needs { Seat } {
+    if s.rates_watch >= 0 { return }
+    let .Some(dir) = rates_dir(s.session) else { return }
+    s.rates_watch = s.watch.add(dir) catch { std.os.Errno { .. } => { return } }
+    s.mark(ProviderKind.Calc.bit())
+}
+
 /// Has `kinds` read again once things have settled.
 fn Stage.mark(mut s: Stage, kinds: u64) {
     if s.dirty == 0 { s.settle = blood_ipc_sys.Deadline.after_ms(SETTLE_MS) }
@@ -405,6 +416,12 @@ fn Stage.take_changes(mut s: Stage) needs { Seat } {
         if c.dir == s.clip_watch {
             if c.ended { s.clip_watch = -1 }
             if c.ended || c.name == HISTORY_NAME { s.mark(ProviderKind.Clipboard.bit()) }
+            continue
+        }
+        if c.dir == s.rates_watch {
+            // Uses are counted in the same directory, and are no news.
+            if c.ended { s.rates_watch = -1 }
+            if c.ended || c.name == RATES_NAME { s.mark(ProviderKind.Calc.bit()) }
             continue
         }
         // Subdirectories have applications of their own.
@@ -458,7 +475,9 @@ fn Stage.stats(mut s: Stage) -> str needs { Seat } {
     out.push(",\"keys\":${m.keys},\"key_commit_ms\":${ms(m.key_commit)},\"key_commit_avg_ms\":${ms(mean(m.key_commit_sum, m.keys))}")
     out.push(",\"key_work_ms\":${ms(m.key_work)},\"key_work_avg_ms\":${ms(mean(m.key_work_sum, m.keys))}")
     out.push(",\"frames\":${p.committed},\"presented\":${p.presented},\"discarded\":${p.discarded},\"refresh_ms\":${ms(m.refresh)}")
-    out.push(",\"entries\":{\"apps\":${c.apps},\"t3\":${c.threads},\"windows\":${c.windows},\"clipboard\":${c.clips},\"system\":${c.system}}}")
+    out.push(",\"entries\":{\"apps\":${c.apps},\"t3\":${c.threads},\"windows\":${c.windows},\"clipboard\":${c.clips},\"system\":${c.system}}")
+    let r: view RatesStore = s.launcher.snapshot.rates
+    out.push(",\"rates\":\"${if r.is_fallback() { "fallback" } else { r.date.clone() }}\"}")
     out
 }
 

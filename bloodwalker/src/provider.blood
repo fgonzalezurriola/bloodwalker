@@ -70,9 +70,11 @@ pub struct Entry {
 pub struct Snapshot {
     pub entries: Vec<Entry>
     pub corpus: blood_fff.Corpus
+    pub rates: RatesStore
 }
 
-/// Indexes `entries`, reading each one's use from `usage` as of unix time `now`.
+/// Indexes `entries`, reading each one's use from `usage` as of unix time `now`. The rates are those
+/// built in, until others take their place.
 pub fn Snapshot.build(move entries: Vec<Entry>, usage: blood_fff.FrecencyStore, now: i64) -> Snapshot {
     let items = [
         blood_fff.IndexItem {
@@ -86,7 +88,7 @@ pub fn Snapshot.build(move entries: Vec<Entry>, usage: blood_fff.FrecencyStore, 
             recency: e.recency
         } for e in entries
     ]
-    Snapshot { entries, corpus: blood_fff.Corpus.build(move items) }
+    Snapshot { entries, corpus: blood_fff.Corpus.build(move items), rates: RatesStore.fallback() }
 }
 
 /// Gives each window the picture of the application it belongs to. Its `app_id` is by convention
