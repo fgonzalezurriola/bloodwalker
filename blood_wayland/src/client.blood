@@ -1,7 +1,7 @@
 namespace blood_wayland
 
-pub const DEFAULT_W: u32 = 680
-pub const DEFAULT_H: u32 = 480
+pub const DEFAULT_W: u32 = 940
+pub const DEFAULT_H: u32 = 500
 /// Beyond this a configured size is taken for a mistake.
 const MAX_LOGICAL: u32 = 8192
 const ONE_SCALE: u32 = 120
@@ -13,6 +13,7 @@ const KEY_RETURN: u32 = 0xFF0D
 const KEY_KP_ENTER: u32 = 0xFF8D
 const KEY_ISO_ENTER: u32 = 0xFE34
 const KEY_ESCAPE: u32 = 0xFF1B
+const KEY_TAB: u32 = 0xFF09
 const KEY_BACKSPACE: u32 = 0xFF08
 const KEY_UP: u32 = 0xFF52
 const KEY_DOWN: u32 = 0xFF54
@@ -20,9 +21,10 @@ const KEY_F1: u32 = 0xFFBE
 const KEY_F4: u32 = 0xFFC1
 const BUTTON_LEFT: u32 = 0x110
 
-/// Keys that act on an entry or close the window. Holding one must not do it twice.
+/// Keys that act on an entry, close the window or turn something on and off. Holding one must not do it
+/// twice.
 priv fn never_repeats(sym: u32) -> bool {
-    sym == KEY_RETURN || sym == KEY_KP_ENTER || sym == KEY_ISO_ENTER || sym == KEY_ESCAPE || (sym >= KEY_F1 && sym <= KEY_F4)
+    sym == KEY_RETURN || sym == KEY_KP_ENTER || sym == KEY_ISO_ENTER || sym == KEY_ESCAPE || sym == KEY_TAB || (sym >= KEY_F1 && sym <= KEY_F4)
 }
 
 /// The keysym of the few keys that must work without any layout, by where they are.
@@ -30,6 +32,7 @@ priv fn bare_key(code: u32) -> u32 {
     match code {
         1 => KEY_ESCAPE
         14 => KEY_BACKSPACE
+        15 => KEY_TAB
         28 => KEY_RETURN
         103 => KEY_UP
         108 => KEY_DOWN

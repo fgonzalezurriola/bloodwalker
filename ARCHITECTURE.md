@@ -70,13 +70,15 @@ bloodwalker/
 │       ├── canvas.blood    # ARGB8888 premultiplied pixel buffer, SDF rounded rects, borders, clipping, damage tracking
 │       ├── font.blood      # Bounded glyph cache over blood_sys FreeType2, UTF-8 measurement, ellipsizing, merged highlight spans
 │       ├── icons.blood     # Built-in vector/SDF icons + bounded pure-Blood PNG icon decoder (max dimensions/decompressed bytes)
-│       ├── png.blood       # Pure Blood PNG encoder (std.compress.deflate.deflate_zlib + std.hash.crc32)
+│       ├── png.blood       # Pure Blood PNG encoder and decoder, and area-averaged downscaling
+│       ├── preview.blood   # The pane beside the list: `Preview`, its drawing and a bounded `PreviewCache`
 │       └── launcher_ui.blood # Noctalia/Raycast/Walker UI renderer (logical coords -> physical pixels, clamped to configure dims)
 ├── bloodwalker/            # Daemon (bloodwalkerd) + providers + detached executor + CLI/bench/render-png tools
 │   ├── package.blood      # Two programs: `bloodwalker.main` (bloodwalker-tool) and `bloodwalker.daemon_main` (bloodwalkerd)
 │   └── src/
 │       ├── main.blood      # Subcommands: daemon, query, exec, gui, render-png, clip-ingest, bench
 │       ├── provider.blood  # Immutable Snapshot, Item, Action, ProviderKind, prefix routing
+│       ├── details.blood   # What an entry has to say in the pane beside the list
 │       ├── desktop.blood   # Full XDG Desktop Entry spec parser (unescape -> Exec quoting -> single-pass field codes, Hidden tombstones, TryExec, Terminal, Path)
 │       ├── t3code.blood    # Worker-owned read-only SQLite WAL loader, PRAGMA data_version + stat invalidation, validated deep-link & cancellable Niri activation
 │       ├── niri.blood      # Non-blocking AF_UNIX Niri IPC client (strict NIRI_SOCKET preference, bounded reads, deadline)
@@ -149,17 +151,17 @@ bloodwalker/
 
 ### 3. Pure Blood Wayland wire protocol (`blood_wayland`) — resolves C1, C2, H1, H2, H3, H4, M1, M2, M3
 - **Option A selected for default launcher on Niri**:
-  - Card-sized unanchored `zwlr_layer_surface_v1` (`anchor = 0`, `set_size(680, 480)`, `exclusive_zone = -1` for exact physical-output centering regardless of panels, `layer = OVERLAY (3)`, `keyboard_interactivity = EXCLUSIVE (1)`).
-  - Rationale: ~2.5 MiB double-buffered at 1× (~5.6 MiB at 1.5×) vs 15.8–35.6 MiB full-screen; avoids compositing transparent margins; Niri auto-selects focused output and centers unanchored surfaces. (Outside-click dismissal is explicitly NOT promised via `wl_keyboard.leave` under Option A; Option B full-output mode can be added later as an opt-in config flag.)
+  - Card-sized unanchored `zwlr_layer_surface_v1` (`anchor = 0`, `set_size(940, 500)`, `exclusive_zone = -1` for exact physical-output centering regardless of panels, `layer = OVERLAY (3)`, `keyboard_interactivity = EXCLUSIVE (1)`).
+  - Rationale: ~3.6 MiB double-buffered at 1× (~8.1 MiB at 1.5×) vs 15.8–35.6 MiB full-screen; avoids compositing transparent margins; Niri auto-selects focused output and centers unanchored surfaces. (Outside-click dismissal is explicitly NOT promised via `wl_keyboard.leave` under Option A; Option B full-output mode can be added later as an opt-in config flag.)
 - **Complete async LayerWindow state machine (C1)**:
   ```text
   Hidden
     -> create wl_surface, zwlr_layer_surface_v1, wp_viewport (if avail), wp_fractional_scale_v1 (if avail)
-    -> set_size(680, 480), set_anchor(0), set_exclusive_zone(-1), set_keyboard_interactivity(1)
+    -> set_size(940, 500), set_anchor(0), set_exclusive_zone(-1), set_keyboard_interactivity(1)
     -> wl_surface.commit()   // MANDATORY initial BUFFERLESS commit
     -> AwaitConfigure
     -> receive zwlr_layer_surface_v1.configure(serial, w, h)
-       (if w==0/h==0 use default 680x480; clamp UI layout to actual logical dims per M3)
+       (if w==0/h==0 use default 940x500; clamp UI layout to actual logical dims per M3)
     -> ack_configure(serial)
     -> compute physical dims:
          if fractional scale: phys = (logical * scale_120 + 60) / 120, viewport.set_destination(logical_w, logical_h), buffer_scale = 1 (M1)
@@ -265,6 +267,8 @@ bloodwalker/
   - Bind optional `wp_presentation` (`presentation-time`) when advertised to report both **commit latency** and **actual display presentation latency** alongside dropped/discarded frames, clearly distinguishing keystroke processing time (< 8 ms) from 120 Hz scanout (~8.33 ms/frame).
 - **Hito 3 clipboard & system safety (L4)**:
   - bloodwalker keeps the clipboard's history itself, in `$XDG_DATA_HOME/bloodwalker/clipboard/` (0700, files 0600), fed by `wl-paste --watch bloodwalker-tool clip-ingest`. `history.tsv` has one line per clip, newest first: `id`, `text|image`, unix seconds, `0|1` pinned, media type, payload (`\t \n \r \\` escaped, or `images/<id>.png`). `id` is the first 128 bits of the content's SHA-256. At most 500 clips (pinned ones are never dropped for age), 64 KiB of text or 16 MiB of PNG each. Changes hold `flock` on `.lock` and replace the file atomically; `scripts/migrate_elephant.go` follows the same rules.
+  - `images/thumbs/` and `images/previews/` hold smaller copies of `images/<id>.png`; the latter fit 720×720 and exist only for images larger than that. `clip-ingest` makes them, and the daemon's reader makes the previews that older images lack, one at a time while nothing is asked of it. Neither is needed: without one, or for a box with more pixels, the original is decoded.
+  - **Preview memory**: `PreviewCache` keeps at most 6 fitted pictures and 8 MiB of pixels, from files of at most 16 MiB and 8192×8192. Hiding the window empties it. `trim_memory` then returns the calling thread's free arena top as well, which `malloc_trim` alone leaves out and the Blood runtime's 64 MiB trim threshold would keep.
   - Clips show only with the `:` prefix or in clipboard mode. Their text is never executed, never recorded in frecency and never passed as an argument: `wl-copy` reads it from its input. A clip marked as sensitive by its owner is not kept.
   - Reboot, Shutdown and Suspend take a second `Enter`, and nothing but `Enter`: any other key takes the question back. They are left out of frecency too.
 - **Currency converter**:

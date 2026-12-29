@@ -408,7 +408,7 @@ test "the first commit has no buffer, and the size decides the first frame" {
         settle(mut w, mut m)?
         assert w.phase() == .AwaitConfigure && !w.is_frame_due()
         assert m.story(from) == "l0 l1 l2 l4 s6"
-        assert m.last(.LayerSurface, 0) == [680u32, 480]
+        assert m.last(.LayerSurface, 0) == [940u32, 500]
         assert m.last(.LayerSurface, 1) == [0u32]
         assert m.last(.LayerSurface, 2) == [0xFFFF_FFFFu32]
         assert m.last(.LayerSurface, 4) == [1u32]
@@ -423,19 +423,19 @@ test "the first commit has no buffer, and the size decides the first frame" {
         settle(mut w, mut m)?
         assert m.count(.LayerSurface, 6) == 1 && m.last(.LayerSurface, 6) == [11u32]
         assert w.is_frame_due()
-        assert w.frame_size() == FrameSize { w: 680, h: 480, logical_w: 680, logical_h: 480, scale_120: 120 }
+        assert w.frame_size() == FrameSize { w: 940, h: 500, logical_w: 940, logical_h: 500, scale_120: 120 }
         assert !w.present([1, 2, 3])?
         assert draw(mut w, 0xFF11_2233)?
         settle(mut w, mut m)?
         assert m.story(from) == "l6 s1 v2 s9 s3 s6"
         assert w.phase() == .Mapped && !w.is_frame_due()
-        assert m.last(.Viewport, 2) == [680u32, 480]
+        assert m.last(.Viewport, 2) == [940u32, 500]
 
         // The pixels are where the compositor will look for them.
         assert m.fds.len() == 1
         let seen = contents(m.fds[0])?
-        assert seen.len() == 680 * 480 * 4
-        assert std.bytes.load_u32_le(seen, 680 * 480 * 4 - 4) == 0xFF11_2233
+        assert seen.len() == 940 * 500 * 4
+        assert std.bytes.load_u32_le(seen, 940 * 500 * 4 - 4) == 0xFF11_2233
 
         // The next frame waits for the callback of this one.
         w.request_frame()

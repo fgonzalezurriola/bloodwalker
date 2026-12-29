@@ -16,9 +16,13 @@ It replaces a GTK4/Go Walker + Elephant setup (`126.6 MiB` for the 4 matching pr
 |---|
 | ![Currency converter](docs/assets/launcher-currency.png) |
 
-| Clipboard history (`Mod+V`) | Inline calculator (`=`) | Destructive confirmation (`>`) |
-|---|---|---|
-| ![Clipboard mode](docs/assets/launcher-clipboard.png) | ![Calculator](docs/assets/launcher-calc.png) | ![System confirm](docs/assets/launcher-confirm.png) |
+| Clipboard image (`Mod+V`) | Clipboard text (`Mod+V`) |
+|---|---|
+| ![Clipboard image preview](docs/assets/launcher-clipboard.png) | ![Clipboard text preview](docs/assets/launcher-clipboard-text.png) |
+
+| Inline calculator (`=`) | Destructive confirmation (`>`) |
+|---|---|
+| ![Calculator](docs/assets/launcher-calc.png) | ![System confirm](docs/assets/launcher-confirm.png) |
 
 ## What is inside
 
@@ -42,6 +46,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for protocol state machines, FFI lifetime
 - **T3 Code threads**: reads `$HOME/.t3/userdata/statev2.sqlite` strictly read-only (`SQLITE_OPEN_READONLY`, `PRAGMA query_only = ON`, `sqlite3_set_authorizer` blocking transactions/writes/config changes), tracks `PRAGMA data_version` plus DB and `-wal` identities, opens `t3code://threads/<environmentId>/<threadId>`, and focuses the T3 Code window in Niri.
 - **Niri windows**: direct non-blocking `AF_UNIX` JSON IPC over `$NIRI_SOCKET`.
 - **Clipboard history (`Mod+V` / `:` prefix)**: persistent text + PNG thumbnails in `$XDG_DATA_HOME/bloodwalker/clipboard/`, pinning (`Ctrl+P`), deletion (`Ctrl+D`), and `wl-paste --watch` ingestion. Never executes clipboard text or records it in app frecency.
+- **Preview pane (`Tab` shows or hides it)**: the selected result in full beside the list: copied images with their dimensions, wrapped text or code, the project and last change of a T3 thread, the details of an app or window, a large answer for sums and currencies, and a warning before Suspend, Reboot, or Shutdown. Windows narrower than 720 px show only the list. The daemon keeps 720 px copies of larger clipboard images in `clipboard/images/previews/` and lets decoded pictures go when the window closes.
 - **Inline calculator (`=` prefix or any math expression)**: pure-Blood recursive-descent parser (`+ - * / ^ % ()`, `sqrt`, `sin`, `cos`, `tan`, `ln`, `log`, `abs`, `floor`, `ceil`, `round`, `pi`, `e`); `Enter` copies the result via `wl-copy -n`.
 - **Currency converter**: `500czk eur`, `$50 to clp`, `1.5k coronas a euros`, or just `500czk` for the two usual currencies. 35 currencies by code, symbol, or name in English, Spanish, and Czech, with typo tolerance from `blood_fff` when two currencies are named. `Enter` copies the plain number. The daemon never goes online: it reads `$XDG_DATA_HOME/bloodwalker/rates.tsv`, which [scripts/update-rates.sh](scripts/update-rates.sh) refreshes, and says so when it falls back to the built-in rates or when the file is more than 7 days old.
 - **System actions (`>` prefix)**: Lock Screen (`noctalia` if installed, else `loginctl lock-session`), Niri Overview, Reload, plus double-`Enter` confirmation for Suspend, Reboot, and Shutdown.
@@ -143,7 +148,7 @@ bloodwalker reload
 ## Usage
 
 - **Prefixes**: `t:` or `@t` (T3 Code threads), `$` (Niri windows), `:` (clipboard), `=` (calculator and currencies), `>` (system actions), `'` (exact folded substring).
-- **Keys**: `Up`/`Down`, `Ctrl+N`/`Ctrl+P`, `PageUp`/`PageDown`, `F1`–`F4` (quick open), `Enter` (activate/copy), `Ctrl+P` (pin in clipboard mode), `Ctrl+D` (delete in clipboard mode), `Esc` (close).
+- **Keys**: `Up`/`Down`, `Ctrl+N`/`Ctrl+P`, `PageUp`/`PageDown`, `F1`–`F4` (quick open), `Enter` (activate/copy), `Tab` (show or hide the preview), `Ctrl+P` (pin in clipboard mode), `Ctrl+D` (delete in clipboard mode), `Esc` (close).
 - **T3 Code binary override**: pass `--t3-bin /path/to/t3code` to `bloodwalkerd` or `bloodwalker-tool` if T3 Code is not at `/opt/t3code-nightly-bin/t3code`.
 - **Headless PNG render & benchmark**:
   ```bash

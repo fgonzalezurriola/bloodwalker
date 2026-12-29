@@ -62,6 +62,7 @@ pub struct Entry {
     pub is_pinned: bool = false
     /// What to ask before acting, for what cannot be undone. Empty for everything else.
     pub confirm: str = ""
+    pub detail: Detail = .None
     pub action: Action
 }
 

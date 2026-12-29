@@ -1,0 +1,81 @@
+namespace bloodwalker
+
+/// What is known of an entry beyond what its row shows, for the pane beside the list.
+pub enum Detail {
+    None
+    /// `workspace` is as people write it, with `~` for home. `updated_at` is in unix seconds, 0 when unknown.
+    Thread { workspace: str, updated_at: i64 }
+    /// The start of a copied text with its line breaks, and how long the whole is.
+    Text { start: str, lines: u64, bytes: u64 }
+    /// A copied picture: its file, a smaller copy that may not be there, and how long the file is.
+    Picture { path: str, small: str, bytes: u64 }
+    Money { given: str, rate: str, origin: str }
+}
+
+/// `path` with `~` in place of `home`.
+priv fn short_path(path: str, home: str) -> str {
+    if home.len() < 2 || !path.starts_with(home) { return path.clone() }
+    let rest: view str = path[home.len()..]
+    if rest.len() == 0 || rest.starts_with("/") { "~$rest" } else { path.clone() }
+}
+
+/// What the pane shows about `e`, drawn with `icon` in the list. `.None` when the row says it all.
+fn Entry.preview(e: Entry, move icon: blood_ui.Icon, now: i64) -> Option<blood_ui.Preview> {
+    let fields: Vec<(str, str)> = []
+    let body = ""
+    let warning = ""
+    match e.kind {
+        .Clipboard => return e.clip_preview(now)
+        .Calc => return e.answer_preview()
+        .Desktop => {
+            if e.subtitle.len() == 0 { return .None }
+            body = e.subtitle.clone()
+            if e.action is .Launch { argv, terminal, .. } {
+                fields.push(("Command", std.text.join(argv, " ")))
+                fields.push(("Type", if terminal { "Terminal application" } else { "Application" }))
+            }
+        }
+        .T3Thread => {
+            fields.push(("Project", e.subtitle.clone()))
+            if e.detail is .Thread { workspace, updated_at } {
+                fields.push(("Workspace", workspace.clone()))
+                if updated_at > 0 { fields.push(("Updated", show_age(updated_at, now))) }
+            }
+        }
+        .NiriWindow => {
+            fields.push(("App", e.subtitle.clone()))
+            if e.action is .FocusWindow { id } { fields.push(("Window", "#$id")) }
+        }
+        .System => {
+            body = e.subtitle.clone()
+            if e.confirm.len() > 0 { warning = "This cannot be undone. It takes Enter twice." }
+        }
+    }
+    .Some(.Detail { icon, title: e.title.clone(), subtitle: "", body, fields, warning, is_hero: false })
+}
+
+fn Entry.clip_preview(e: Entry, now: i64) -> Option<blood_ui.Preview> {
+    let age = show_age(e.stamp, now)
+    match e.detail {
+        .Picture { path, small, bytes } => .Some(.Image {
+            path: path.clone(), small: small.clone(), label: e.title.clone(), meta: "PNG · ${show_size(bytes)} · $age", is_pinned: e.is_pinned
+        })
+        .Text { start, lines, bytes } => .Some(.Text {
+            heading: "Text", body: start.clone(), mono: true
+            meta: "${if lines == 1 { "1 line" } else { "$lines lines" }} · ${show_size(bytes)} · $age", is_pinned: e.is_pinned
+        })
+        _ => .None
+    }
+}
+
+fn Entry.answer_preview(e: Entry) -> Option<blood_ui.Preview> {
+    let about = "Calculator"
+    let asked = e.subtitle.clone()
+    let fields: Vec<(str, str)> = []
+    if e.detail is .Money { given, rate, origin } {
+        about = "Currency"
+        asked = "$given ="
+        fields = [("Rate", rate.clone()), (if is_digit(origin.byte(0)) { "Date" } else { "Rates" }, origin.clone())]
+    }
+    .Some(.Detail { icon: .Calculator, title: e.title.clone(), subtitle: about, body: asked, fields, warning: "", is_hero: true })
+}

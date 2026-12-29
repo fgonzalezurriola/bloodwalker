@@ -18,12 +18,17 @@ priv fn undo_alpha(channel: u32, alpha: u32) -> u8 {
 }
 
 /// The canvas as an 8-bit RGBA PNG. The same pixels always give the same bytes.
-pub fn encode_png(c: Canvas) -> std.bytes.Bytes requires c.w > 0 && c.h > 0 {
-    let raw = std.bytes.Bytes.with_capacity((c.w.to_u64() * 4 + 1) * c.h.to_u64())
-    for y in 0..c.h.to_u64() {
+pub fn encode_png(c: Canvas) -> std.bytes.Bytes requires c.w > 0 && c.h > 0 { encode_pixels(c.w, c.h, c.px) }
+
+/// The picture as `encode_png` writes a canvas.
+pub fn Image.to_png(m: Image) -> std.bytes.Bytes requires m.w > 0 && m.h > 0 { encode_pixels(m.w, m.h, m.px) }
+
+priv fn encode_pixels(w: u32, h: u32, px: [u32]) -> std.bytes.Bytes {
+    let raw = std.bytes.Bytes.with_capacity((w.to_u64() * 4 + 1) * h.to_u64())
+    for y in 0..h.to_u64() {
         raw.push_byte(0)
-        for x in 0..c.w.to_u64() {
-            let p = c.px[y * c.w.to_u64() + x]
+        for x in 0..w.to_u64() {
+            let p = px[y * w.to_u64() + x]
             let a = p >> 24
             raw.push_byte(undo_alpha((p >> 16) & 0xFF, a))
             raw.push_byte(undo_alpha((p >> 8) & 0xFF, a))
@@ -34,8 +39,8 @@ pub fn encode_png(c: Canvas) -> std.bytes.Bytes requires c.w > 0 && c.h > 0 {
     let out = std.bytes.Bytes.new()
     out.push_bytes(SIGNATURE)
     let header = std.bytes.Bytes.new()
-    header.push_u32_be(c.w)
-    header.push_u32_be(c.h)
+    header.push_u32_be(w)
+    header.push_u32_be(h)
     // Eight bits, RGBA, and the only compression, filtering and order that need no more said.
     header.push_bytes([8, 6, 0, 0, 0])
     push_chunk(mut out, "IHDR", header)
@@ -102,12 +107,17 @@ priv fn read_header(body: [u8], limits: PngLimits) -> Header fails { PngError } 
 /// Reads a PNG of at most 256 by 256 pixels, as icons are.
 pub fn decode_png(file: [u8]) -> Image fails { PngError } { decode_within(file, PngLimits {})? }
 
-/// A small copy of a PNG, itself a PNG, with no side longer than `side`.
-pub fn thumbnail_png(file: [u8], side: u32) -> std.bytes.Bytes fails { PngError } requires side > 0 && side <= MAX_SIDE {
-    let small = decode_within(file, PICTURE_LIMITS)?.within(side)
-    let c = Canvas.new(small.w, small.h)
-    c.px = small.px
-    encode_png(c)
+/// Reads a PNG as large as a picture of a whole screen.
+pub fn decode_picture(file: [u8]) -> Image fails { PngError } { decode_within(file, PICTURE_LIMITS)? }
+
+/// The bytes at the start of a PNG that say how large it is.
+pub const PNG_HEAD: u64 = 24
+
+/// The width and height that the start of a PNG gives, without reading the rest.
+pub fn png_size(head: [u8]) -> Option<(u32, u32)> {
+    if head.len() < PNG_HEAD || std.bytes.cmp(head[0..8], SIGNATURE) != .Equal || std.bytes.load_u32_be(head, 12) != IHDR { return .None }
+    let size = (std.bytes.load_u32_be(head, 16), std.bytes.load_u32_be(head, 20))
+    if size.0 == 0 || size.1 == 0 { .None } else { .Some(size) }
 }
 
 /// Reads a PNG of a size within `limits`. The size is checked before anything is inflated, and
@@ -160,9 +170,30 @@ priv fn decode_within(file: [u8], limits: PngLimits) -> Image fails { PngError }
     for y in 0..h.h.to_u64() {
         let from = y * (row.to_u64() + 1) + 1
         let line: [u8] = raw.view_of()[from..from + row.to_u64()]
+        // What nearly every picture is. The general way takes several times as long.
+        if h.depth == 8 && h.kind == 2 && clear.len() == 0 { push_rgb(mut px, line); continue }
+        if h.depth == 8 && h.kind == 6 { push_rgba(mut px, line); continue }
         for x in 0..h.w.to_u64() { px.push(read_pixel(h, line, x, palette, clear)?.premultiplied()) }
     }
     Image { w: h.w, h: h.h, px }
+}
+
+/// Adds a row of plain RGB.
+@overflow(wrap)
+priv fn push_rgb(mut px: Vec<u32>, line: [u8]) {
+    let n = line.len() / 3
+    for i in 0..n { px.push(0xFF00_0000 | (line[i * 3].to_u32() << 16) | (line[i * 3 + 1].to_u32() << 8) | line[i * 3 + 2].to_u32()) }
+}
+
+/// Adds a row of plain RGBA.
+@overflow(wrap)
+priv fn push_rgba(mut px: Vec<u32>, line: [u8]) {
+    let n = line.len() / 4
+    for i in 0..n {
+        let a = line[i * 4 + 3].to_u32()
+        let color = (line[i * 4].to_u32() << 16) | (line[i * 4 + 1].to_u32() << 8) | line[i * 4 + 2].to_u32()
+        px.push(if a == 255 { 0xFF00_0000 | color } else { scale_pixel(0xFF00_0000 | color, a) })
+    }
 }
 
 const IHDR: u32 = 0x4948_4452
@@ -216,15 +247,8 @@ priv fn undo_filters(mut raw: Vec<u8>, row: u64, step: u64) fails { PngError } {
             }
             _ => {
                 if y > 0 {
-                    let prev = base - stride
-                    let lim = std.num.min(step, row)
-                    for x in 0..lim {
-                        raw[base + x] = (raw[base + x].to_u32() + raw[prev + x].to_u32()).to_u8()
-                    }
-                    for x in step..row {
-                        let g = paeth(raw[base + x - step].to_u32(), raw[prev + x].to_u32(), raw[prev + x - step].to_u32())
-                        raw[base + x] = (raw[base + x].to_u32() + g).to_u8()
-                    }
+                    let two: [u8] = raw.slice_mut(start - stride, start + stride)
+                    undo_paeth(mut two, step)
                 } else {
                     for x in step..row {
                         raw[base + x] = (raw[base + x].to_u32() + raw[base + x - step].to_u32()).to_u8()
@@ -235,17 +259,29 @@ priv fn undo_filters(mut raw: Vec<u8>, row: u64, step: u64) fails { PngError } {
     }
 }
 
-@inline
+/// Undoes the Paeth filter on the second of `two` rows, each behind its filter byte. Photographs and
+/// screens are mostly this, so it goes sample by sample with what it needs next at hand.
 @overflow(wrap)
-priv fn paeth(a: u32, b: u32, c: u32) -> u32 {
-    let ai = a.to_i32()
-    let bi = b.to_i32()
-    let ci = c.to_i32()
-    let p = ai + bi - ci
-    let pa = (p - ai).abs()
-    let pb = (p - bi).abs()
-    let pc = (p - ci).abs()
-    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+priv fn undo_paeth(mut two: [u8], step: u64) requires step > 0 {
+    let stride = two.len() / 2
+    for lane in 0..std.num.min(step, stride - 1) {
+        let left: i32 = 0
+        let corner: i32 = 0
+        let up_at = 1 + lane
+        while up_at < stride {
+            let up = two[up_at].to_i32()
+            // How far `left + up - corner` is from each of the three.
+            let from_left = (up - corner).abs()
+            let from_up = (left - corner).abs()
+            let from_corner = (left + up - 2 * corner).abs()
+            let near = if from_up <= from_corner { up } else { corner }
+            let guess = if from_left <= from_up && from_left <= from_corner { left } else { near }
+            left = (two[up_at + stride].to_i32() + guess) & 0xFF
+            two[up_at + stride] = left.to_u8()
+            corner = up
+            up_at += step
+        }
+    }
 }
 
 /// Sample `i` of a row, as stored: up to 16 bits.
@@ -302,50 +338,88 @@ pub fn Image.within(m: Image, side: u32) -> Image requires side > 0 && m.w > 0 &
 /// The picture at another size, each pixel the average of the area it covers.
 pub fn Image.scaled(m: Image, w: u32, h: u32) -> Image requires w > 0 && h > 0 && m.w > 0 && m.h > 0 {
     if w == m.w && h == m.h { return Image { w, h, px: m.px.clone() } }
+    let narrow = Vec.with_capacity<u32>(w.to_u64() * m.h.to_u64())
+    let across = Shares.of(m.w, w)
+    for y in 0..m.h.to_u64() { across.average_row(m.px.view_of()[y * m.w.to_u64()..(y + 1) * m.w.to_u64()], mut narrow) }
     let px = Vec.with_capacity<u32>(w.to_u64() * h.to_u64())
-    let kx = m.w.to_f32() / w.to_f32()
-    let ky = m.h.to_f32() / h.to_f32()
-    for y in 0..h {
-        for x in 0..w { px.push(m.average(x.to_f32() * kx, y.to_f32() * ky, (x + 1).to_f32() * kx, (y + 1).to_f32() * ky)) }
+    let down = Shares.of(m.h, h)
+    let low: Vec<u64> = Vec.filled(w.to_u64(), 0)
+    let high: Vec<u64> = Vec.filled(w.to_u64(), 0)
+    for y in 0..h.to_u64() {
+        for sum in mut low { sum = HALF_SHARES }
+        for sum in mut high { sum = HALF_SHARES }
+        for i in down.starts[y]..down.starts[y + 1] {
+            let row = (down.first[y] + i - down.starts[y]) * w.to_u64()
+            add_row(mut low, mut high, narrow.view_of()[row..row + w.to_u64()], down.weights[i])
+        }
+        for x in 0..w.to_u64() { px.push(join_lanes(low[x], high[x])) }
     }
     Image { w, h, px }
 }
 
-@overflow(wrap)
-fn Image.average(m: Image, x0: f32, y0: f32, x1: f32, y1: f32) -> u32 {
-    let s0: f32 = 0.0
-    let s1: f32 = 0.0
-    let s2: f32 = 0.0
-    let s3: f32 = 0.0
-    let total: f32 = 0.0
-    let sy0 = std.f32.floor(y0).to_u32()
-    let sy1 = std.num.min(std.f32.ceil(y1).to_u32(), m.h)
-    let sx0 = std.f32.floor(x0).to_u32()
-    let sx1 = std.num.min(std.f32.ceil(x1).to_u32(), m.w)
-    let mw = m.w.to_u64()
-    for y in sy0..sy1 {
-        let tall = std.f32.min(y1, (y + 1).to_f32()) - std.f32.max(y0, y.to_f32())
-        if tall <= 0.0 { continue }
-        let row = y.to_u64() * mw
-        let line: [u32] = m.px.view_of()[row + sx0.to_u64()..row + sx1.to_u64()]
-        let n = line.len()
-        for i in 0..n {
-            let x = sx0 + i.to_u32()
-            let share = tall * (std.f32.min(x1, (x + 1).to_f32()) - std.f32.max(x0, x.to_f32()))
-            if share <= 0.0 { continue }
-            let p = line[i]
-            s0 += share * (p & 0xFF).to_f32()
-            s1 += share * ((p >> 8) & 0xFF).to_f32()
-            s2 += share * ((p >> 16) & 0xFF).to_f32()
-            s3 += share * (p >> 24).to_f32()
-            total += share
+/// How much of each old pixel goes into each new one along one side, in 65536ths that add up to
+/// exactly 65536. New pixel `i` takes `weights[starts[i]..starts[i + 1]]` of the old ones from `first[i]`.
+struct Shares { first: Vec<u64>, starts: Vec<u64>, weights: Vec<u64> }
+
+fn Shares.of(from: u32, to: u32) -> Shares requires from > 0 && to > 0 {
+    let s = Shares { first: Vec.with_capacity<u64>(to.to_u64()), starts: [0], weights: [] }
+    // Lengths are counted so that an old pixel is `new` long and a new one `old`.
+    let old = from.to_u64()
+    let new = to.to_u64()
+    for i in 0..new {
+        let begin = i * old
+        let end = begin + old
+        let at = begin / new
+        s.first.push(at)
+        let done: u64 = 0
+        while at * new < end {
+            let covered = std.num.min((at + 1) * new, end) - begin
+            s.weights.push(covered * 65536 / old - done)
+            done = covered * 65536 / old
+            at += 1
         }
+        s.starts.push(s.weights.len())
     }
-    if total <= 0.0 { return 0 }
-    let inv = 1.0 / total
-    let c0 = std.num.min((s0 * inv + 0.5).to_u32(), 255)
-    let c1 = std.num.min((s1 * inv + 0.5).to_u32(), 255)
-    let c2 = std.num.min((s2 * inv + 0.5).to_u32(), 255)
-    let c3 = std.num.min((s3 * inv + 0.5).to_u32(), 255)
-    c0 | (c1 << 8) | (c2 << 16) | (c3 << 24)
+    s
+}
+
+/// Half a share in both lanes, for rounding.
+const HALF_SHARES: u64 = 0x0000_8000_0000_8000
+
+/// Two of a pixel's channels with room above each for a sum: blue and red, or green and alpha.
+@inline
+priv fn low_lanes(p: u32) -> u64 { (p & 0xFF).to_u64() | ((p & 0x00FF_0000).to_u64() << 16) }
+@inline
+priv fn high_lanes(p: u32) -> u64 { low_lanes(p >> 8) }
+
+@inline
+priv fn join_lanes(low: u64, high: u64) -> u32 {
+    ((low >> 16) & 0xFF).to_u32() | (((low >> 48) & 0xFF).to_u32() << 16) | (((high >> 16) & 0xFF).to_u32() << 8) | (((high >> 48) & 0xFF).to_u32() << 24)
+}
+
+@overflow(wrap)
+fn Shares.average_row(s: Shares, line: [u32], mut out: Vec<u32>) {
+    let weights: [u64] = s.weights
+    for i in 0..s.first.len() {
+        let from = s.starts[i]
+        let n = s.starts[i + 1] - from
+        let part: [u32] = line[s.first[i]..s.first[i] + n]
+        let share: [u64] = weights[from..from + n]
+        let low = HALF_SHARES
+        let high = HALF_SHARES
+        for k in 0..n {
+            low += low_lanes(part[k]) * share[k]
+            high += high_lanes(part[k]) * share[k]
+        }
+        out.push(join_lanes(low, high))
+    }
+}
+
+@overflow(wrap)
+priv fn add_row(mut low: [u64], mut high: [u64], line: [u32], weight: u64) requires low.len() == line.len() && high.len() == line.len() {
+    let n = line.len()
+    for i in 0..n {
+        low[i] += low_lanes(line[i]) * weight
+        high[i] += high_lanes(line[i]) * weight
+    }
 }

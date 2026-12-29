@@ -176,20 +176,20 @@ test "stills repeat exactly, and follow the query, the scale and the choice" {
     provide { Screen } {
         let a = still_of("genealogia", StillOptions {})?
         let b = still_of("genealogia", StillOptions {})?
-        assert a.w == 680 && a.h == 480 && a.hash == b.hash && std.bytes.cmp(a.png, b.png) == .Equal
+        assert a.w == 940 && a.h == 500 && a.hash == b.hash && std.bytes.cmp(a.png, b.png) == .Equal
         assert still_of("", StillOptions {})?.hash != a.hash
         assert still_of("genealogia", StillOptions { select: 1 })?.hash != a.hash
         let large = still_of("genealogia", StillOptions { scale_120: 180 })?
-        assert large.w == 1020 && large.h == 720 && large.hash != a.hash
+        assert large.w == 1410 && large.h == 750 && large.hash != a.hash
         // The smallest there is.
         assert still_of("", StillOptions { w: 1, h: 1, select: 1_000_000 })?.w == 1
     }
 }
 
 test "options of a still: sizes, scales and mistakes" {
-    let a = parse_args(["out.png", "--query", "a b", "--width", "300", "--height", "200", "--scale", "1.5", "--select", "2", "--fixture"])?
+    let a = parse_args(["out.png", "--query", "a b", "--width", "300", "--height", "200", "--scale", "1.5", "--select", "2", "--fixture", "--no-preview"])?
     assert a.words == ["out.png"] && a.query == "a b" && a.fixture
-    assert a.still.w == 300 && a.still.h == 200 && a.still.scale_120 == 180 && a.still.select == 2
+    assert a.still.w == 300 && a.still.h == 200 && a.still.scale_120 == 180 && a.still.select == 2 && a.still.is_plain && a.still.is_sample
     for bad in ["0", "0.1", "5", "nan", "inf", "-1", "x", ""] { assert (try parse_scale(bad)).is_err() }
     for bad in ["0", "8193", "x", "1.5"] { assert (try parse_side("--width", bad)).is_err() }
     assert parse_scale("0.25")? == 30 && parse_scale("4")? == 480

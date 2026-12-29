@@ -31,7 +31,19 @@ priv fn run_reader(session: Session, asks: std.sync.Channel<Ask>, news: std.sync
     let s = Sources.lasting(session)
     defer Sources.close(move s)
     let told: Set<str> = Set.new()
+    // Images kept before there were copies for the pane get theirs one by one, while nobody asks.
+    let looked_at: Set<str> = Set.new()
+    let waiting: Vec<(str, str)> = []
     loop {
+        if waiting.len() > 0 && asks.len() == 0 && !asks.is_closed() {
+            if waiting.try_pop() is .Some(next) && (try shrink_picture(next.0, next.1)) is .Err(why) {
+                // The next would fare no better.
+                log("${why.path}: ${why.kind.message()}")
+                waiting.clear()
+            }
+            if waiting.len() == 0 { blood_ipc_sys.trim_memory() }
+            continue
+        }
         let ask = asks.recv() catch { std.sync.ChannelClosed {} => { return } }
         let kinds: u64 = 0
         let problem = ""
@@ -54,6 +66,7 @@ priv fn run_reader(session: Session, asks: std.sync.Channel<Ask>, news: std.sync
             bell.ring()
             if kinds == 0 { break }
         }
+        if kinds & ProviderKind.Clipboard.bit() != 0 { for p in move s.unshrunk(mut looked_at) { waiting.push(p) } }
         blood_ipc_sys.trim_memory()
     }
 }
@@ -272,7 +285,7 @@ fn Stage.hide(mut s: Stage) needs { Seat } {
     s.wanted = .None
     s.meter.waiting_since = 0
     s.window.hide() catch { why => s.lose(why) }
-    s.renderer.canvas.release()
+    s.renderer.release_idle()
     blood_ipc_sys.trim_memory()
 }
 
@@ -343,6 +356,9 @@ fn Stage.draw(mut s: Stage) needs { Seat } {
     s.meter.waiting_since = 0
 }
 
+/// What code is mostly written with.
+const WARM_LETTERS: str = "abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789 _-+=*/\\|<>(){}[]:;,.'`~!?@#%^&"
+
 /// Draws what the next window will start with, so that its letters and pictures are ready.
 fn Stage.draw_ahead(mut s: Stage) needs { Seat } {
     s.renderer.icons.warm_index()
@@ -350,9 +366,13 @@ fn Stage.draw_ahead(mut s: Stage) needs { Seat } {
     for mode in modes {
         s.launcher.reset(mode, unix_now())
         s.launcher.set_visible(s.layout.visible)
-        let _ = s.renderer.draw(s.launcher.view(), s.size.logical_w, s.size.logical_h, s.size.scale_120)
+        let view = s.launcher.view()
+        // Pictures are let go of below, and this comes around every minute. Code in their place has
+        // its letters ready too.
+        if view.preview is .Some(.Image { .. }) { view.preview = .Some(.Text { heading: "", body: WARM_LETTERS, mono: true, meta: "", is_pinned: false }) }
+        let _ = s.renderer.draw(view, s.size.logical_w, s.size.logical_h, s.size.scale_120)
     }
-    s.renderer.canvas.release()
+    s.renderer.release_idle()
     blood_ipc_sys.trim_memory()
 }
 

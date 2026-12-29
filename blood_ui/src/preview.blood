@@ -1,0 +1,275 @@
+namespace blood_ui
+
+/// More of the chosen result than its row has room for, in the pane beside the list.
+pub enum Preview {
+    Image {
+        /// The PNG itself.
+        path: str
+        /// A smaller copy of it that is quicker to read, or nothing. One that is not there is no matter.
+        small: str
+        label: str
+        /// What follows the picture's width and height under it.
+        meta: str
+        is_pinned: bool
+    }
+    Text { heading: str, body: str, mono: bool, meta: str, is_pinned: bool }
+    Detail {
+        icon: Icon
+        title: str
+        subtitle: str
+        body: str
+        /// Names and what stands behind each.
+        fields: Vec<(str, str)>
+        /// What to be careful about, or nothing.
+        warning: str
+        /// The title is an answer, and is shown as large as it fits.
+        is_hero: bool
+    }
+}
+
+/// How many pictures are kept ready, and how many bytes their pixels may take together.
+pub const MAX_PREVIEWS: u64 = 6
+pub const MAX_PREVIEW_BYTES: u64 = 8388608
+/// The largest file read for a preview.
+const MAX_PICTURE_FILE: u64 = 16777216
+/// A square of this side, four bytes to the pixel, is all that may be kept.
+const MAX_BOX: u32 = 1448
+
+/// A picture fitted into a box, or that there is none to be had from its file.
+struct Fitted {
+    path: str
+    box_w: u32
+    box_h: u32
+    /// The size of the picture in the file.
+    w: u32
+    h: u32
+    image: Option<Image>
+}
+
+fn Fitted.bytes(f: Fitted) -> u64 { if f.image is .Some(m) { m.px.len() * 4 } else { 0 } }
+
+/// The last pictures previewed, at the size they were shown. Never more than `MAX_PREVIEWS`, nor more
+/// than `MAX_PREVIEW_BYTES`: those not looked at for longest go first.
+pub struct PreviewCache {
+    /// The one looked at last is at the end.
+    priv kept: Vec<Fitted>
+    /// Pictures that stand for files there are none of.
+    priv given: Map<str, Image>
+}
+
+pub fn PreviewCache.new() -> PreviewCache { PreviewCache { kept: [], given: Map.new() } }
+
+pub fn PreviewCache.len(c: PreviewCache) -> u64 { c.kept.len() }
+
+pub fn PreviewCache.bytes(c: PreviewCache) -> u64 {
+    let sum: u64 = 0
+    for f in c.kept { sum += f.bytes() }
+    sum
+}
+
+/// Lets go of every picture that can be read again.
+pub fn PreviewCache.clear(mut c: PreviewCache) { c.kept = [] }
+
+/// The picture at `path`, no larger than `box_w * box_h` nor than it is. `small` is read in its place
+/// when it has all the pixels that takes.
+fn PreviewCache.get(mut c: PreviewCache, path: str, small: str, box_w: u32, box_h: u32) -> view Fitted needs { std.sys.Fs } requires box_w > 0 && box_h > 0 {
+    let w = std.num.min(box_w, MAX_BOX)
+    let h = std.num.min(box_h, MAX_BOX)
+    let found: Option<Fitted> = .None
+    if c.kept.find_index({ f => f.path == path && f.box_w == w && f.box_h == h }) is .Some(i) { found = c.kept.try_remove(i) }
+    let fitted = found ?? c.load(path, small, w, h)
+    while c.kept.len() > 0 && (c.kept.len() >= MAX_PREVIEWS || c.bytes() + fitted.bytes() > MAX_PREVIEW_BYTES) { let _ = c.kept.try_remove(0) }
+    c.kept.push(fitted)
+    c.kept[c.kept.len() - 1]
+}
+
+fn PreviewCache.load(c: PreviewCache, path: str, small: str, box_w: u32, box_h: u32) -> Fitted needs { std.sys.Fs } {
+    let none = Fitted { path: path.clone(), box_w, box_h, w: 0, h: 0, image: .None }
+    if c.given.get_view(path) is .Some(m) {
+        let to = fit_size(m.w, m.h, box_w, box_h)
+        return Fitted { w: m.w, h: m.h, image: .Some(m.scaled(to.0, to.1)), ..none }
+    }
+    let .Some(size) = read_size(path) else { return none }
+    let to = fit_size(size.0, size.1, box_w, box_h)
+    let read: Option<Image> = .None
+    if small.len() > 0 && read_picture(small) is .Some(m) && m.w >= to.0 && m.h >= to.1 { read = .Some(m) }
+    if read is .None { read = read_picture(path) }
+    let .Some(m) = read else { return none }
+    Fitted { w: size.0, h: size.1, image: .Some(m.scaled(to.0, to.1)), ..none }
+}
+
+/// The size that a picture of `w * h` has in a box: as large as fits, and never larger than it is.
+priv fn fit_size(w: u32, h: u32, box_w: u32, box_h: u32) -> (u32, u32) {
+    if w <= box_w && h <= box_h { return (w, h) }
+    let a = w.to_u64()
+    let b = h.to_u64()
+    if a * box_h.to_u64() >= b * box_w.to_u64() { (box_w, std.num.max(b * box_w.to_u64() / a, 1).to_u32()) } else { (std.num.max(a * box_h.to_u64() / b, 1).to_u32(), box_h) }
+}
+
+/// The width and height of the PNG at `path`, from its first bytes alone.
+priv fn read_size(path: str) -> Option<(u32, u32)> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch { std.sys.IoError { .. } => { return .None } }
+    let head = try std.sys.Fs.read_exact_at(fd, 0, PNG_HEAD)
+    std.sys.Fs.close_quiet(move fd)
+    if head is .Ok(bytes) { png_size(bytes) } else { .None }
+}
+
+priv fn read_picture(path: str) -> Option<Image> needs { std.sys.Fs } {
+    let file = std.sys.Fs.read_regular_bounded(path, MAX_PICTURE_FILE) catch { std.sys.IoError { .. } => { return .None } }
+    let read = try decode_picture(file)
+    if move read is .Ok(m) { .Some(m) } else { .None }
+}
+
+/// The space around what the pane shows.
+const PANE_PAD: u32 = 16
+/// What stands under a picture or a text: its name, and what is known about it.
+const CAPTION_H: u32 = 40
+
+fn Renderer.draw_preview(mut r: Renderer, l: Layout, p: Preview) needs { blood_sys.Font, std.sys.Fs } {
+    let s = l.scale_120
+    let room = l.preview.inset(dots(PANE_PAD, s))
+    if room.w() < dots(120, s) || room.h() < dots(90, s) { return }
+    let old = r.canvas.clip_to(room)
+    match p {
+        .Image { path, small, label, meta, is_pinned } => {
+            let size = r.draw_picture(l, room, path, small)
+            r.draw_caption(l, room, label, if size.len() > 0 && meta.len() > 0 { "$size · $meta" } else { "$size$meta" }, is_pinned)
+        }
+        .Text { heading, body, mono, meta, is_pinned } => {
+            let well = r.draw_well(l, room)
+            let inside = well.inset(dots(12, s))
+            let style = text_style(if mono { .Mono } else { .Regular }, 13, l)
+            r.draw_paragraph(l, inside, body, Look.plain(style, rgb(ON_SURFACE)), 19, std.u64.MAX)
+            r.draw_edge(l, well)
+            r.draw_caption(l, room, heading, meta, is_pinned)
+        }
+        .Detail { icon, title, subtitle, body, fields, warning, is_hero } => {
+            let from = if is_hero { r.draw_answer(l, room, title, subtitle, body) } else { r.draw_heading(l, room, icon, title, subtitle, body) }
+            let left = Rect { y0: from, ..room }
+            if warning.len() > 0 { left.y0 = r.draw_warning(l, left, warning) }
+            r.draw_fields(l, left, fields)
+        }
+    }
+    r.canvas.restore_clip(old)
+}
+
+/// The sunken frame that a picture or a text stands in, over `room` less its caption.
+fn Renderer.draw_well(mut r: Renderer, l: Layout, room: Rect) -> Rect {
+    let well = Rect { y1: room.y1 - dots(CAPTION_H, l.scale_120), ..room }
+    r.canvas.fill_rounded(well.rounded(dots(9, l.scale_120).to_f32()), rgb(WELL))
+    well
+}
+
+fn Renderer.draw_edge(mut r: Renderer, l: Layout, well: Rect) {
+    r.canvas.stroke_rounded(well.rounded(dots(9, l.scale_120).to_f32()), hairline(l), rgb(WELL_EDGE))
+}
+
+/// Draws the name and what is known at the foot of `room`, with a pin when it is pinned.
+fn Renderer.draw_caption(mut r: Renderer, l: Layout, room: Rect, label: str, meta: str, is_pinned: bool) needs { blood_sys.Font } {
+    let s = l.scale_120
+    let top = room.y1 - dots(CAPTION_H, s)
+    let name = text_style(.Bold, 13, l)
+    let small = text_style(.Regular, 12, l)
+    let x = room.x0 + dots(2, s)
+    let end = room.x1 - dots(2, s)
+    if is_pinned {
+        let pin = dots(14, s)
+        draw_pin_icon(mut r.canvas, Rect.sized(end - pin, top + dots(12, s), pin, pin), rgb(PRIMARY))
+        end -= pin + dots(8, s)
+    }
+    let base = r.baseline(top + dots(16, s), name)
+    r.fonts.draw(mut r.canvas, x, base, label, [], Look.plain(name, rgb(ON_SURFACE)), end - x)
+    let under = r.baseline(top + dots(33, s), small)
+    let _ = r.fonts.draw(mut r.canvas, x, under, meta, [], Look.plain(small, rgb(ON_SURFACE_VARIANT)), end - x)
+}
+
+/// Draws a picture in its frame, and returns its width and height, or nothing when it cannot be read.
+fn Renderer.draw_picture(mut r: Renderer, l: Layout, room: Rect, path: str, small: str) -> str needs { std.sys.Fs } {
+    let s = l.scale_120
+    let well = r.draw_well(l, room)
+    // Far enough in for its corners to stay clear of the round ones.
+    let inside = well.inset(dots(5, s))
+    let shown: view Fitted = r.previews.get(path, small, inside.w().to_u32(), inside.h().to_u32())
+    let size = ""
+    if shown.image is .Some(m) {
+        let x = inside.x0 + (inside.w() - m.w.to_i32()) / 2
+        let y = inside.y0 + (inside.h() - m.h.to_i32()) / 2
+        r.canvas.draw_image(x, y, m.w, m.h, m.px)
+        size = "${shown.w} × ${shown.h}"
+    } else {
+        let side = dots(48, s)
+        draw_vector_icon(mut r.canvas, Rect.sized(inside.x0 + (inside.w() - side) / 2, inside.y0 + (inside.h() - side) / 2, side, side), .Clipboard)
+    }
+    r.draw_edge(l, well)
+    size
+}
+
+/// Draws `text` from the top of `room` in lines `line_h` logical pixels apart, no more than `most` nor
+/// than there is room for, and returns where the next thing may start.
+fn Renderer.draw_paragraph(mut r: Renderer, l: Layout, room: Rect, text: str, look: Look, line_h: u32, most: u64) -> i32 needs { blood_sys.Font } {
+    let tall = std.num.max(dots(line_h, l.scale_120), 1)
+    let lines = r.fonts.wrap(text, look.style, room.w(), std.num.min(most, (room.h() / tall).to_u64()))
+    let y = room.y0
+    for line in lines {
+        let base = r.baseline(y + tall / 2, look.style)
+        r.fonts.draw(mut r.canvas, room.x0, base, line, [], look, room.w())
+        y += tall
+    }
+    y
+}
+
+/// A large icon, a title and what there is to say, and returns where the next thing may start.
+fn Renderer.draw_heading(mut r: Renderer, l: Layout, room: Rect, icon: Icon, title: str, subtitle: str, body: str) -> i32 needs { blood_sys.Font, std.sys.Fs } {
+    let s = l.scale_120
+    let side = dots(64, s)
+    r.draw_large_icon(Rect.sized(room.x0, room.y0, side, side), icon)
+    let y = room.y0 + side + dots(14, s)
+    y = r.draw_paragraph(l, Rect { y0: y, ..room }, title, Look.plain(text_style(.Bold, 18, l), rgb(ON_SURFACE)), 25, 5)
+    if subtitle.len() > 0 { y = r.draw_paragraph(l, Rect { y0: y + dots(2, s), ..room }, subtitle, Look.plain(text_style(.Regular, 13, l), rgb(ON_SURFACE_VARIANT)), 20, 2) }
+    if body.len() > 0 { y = r.draw_paragraph(l, Rect { y0: y + dots(4, s), ..room }, body, Look.plain(text_style(.Regular, 14, l), rgb(ON_SURFACE_VARIANT)), 21, 6) }
+    y + dots(12, s)
+}
+
+/// What was asked, and under it the answer, as large as fits on one line.
+fn Renderer.draw_answer(mut r: Renderer, l: Layout, room: Rect, title: str, subtitle: str, body: str) -> i32 needs { blood_sys.Font } {
+    let s = l.scale_120
+    let quiet = rgb(ON_SURFACE_VARIANT)
+    let y = room.y0 + dots(8, s)
+    if subtitle.len() > 0 { y = r.draw_paragraph(l, Rect { y0: y, ..room }, subtitle, Look.plain(text_style(.Bold, 12, l), rgb(SECONDARY)), 22, 1) }
+    if body.len() > 0 { y = r.draw_paragraph(l, Rect { y0: y, ..room }, body, Look.plain(text_style(.Regular, 16, l), quiet), 24, 6) }
+    let size: u32 = 40
+    while size > 20 && r.fonts.measure(title, text_style(.Bold, size, l)) > room.w() { size -= 4 }
+    y = r.draw_paragraph(l, Rect { y0: y + dots(6, s), ..room }, title, Look.plain(text_style(.Bold, size, l), rgb(PRIMARY)), size + 14, 3)
+    y + dots(10, s)
+}
+
+fn Renderer.draw_warning(mut r: Renderer, l: Layout, room: Rect, text: str) -> i32 needs { blood_sys.Font } {
+    let s = l.scale_120
+    let look = Look.plain(text_style(.Bold, 13, l), rgb(ERROR))
+    let inside = room.inset(dots(12, s))
+    let lines = r.fonts.wrap(text, look.style, inside.w(), 3).len()
+    let box = Rect.sized(room.x0, room.y0, room.w(), dots(20, s) * lines.to_i32() + dots(20, s))
+    if lines == 0 || box.y1 > room.y1 { return room.y0 }
+    let shape = box.rounded(dots(9, s).to_f32())
+    r.canvas.fill_rounded(shape, rgb(ERROR).with_alpha(30))
+    r.canvas.stroke_rounded(shape, hairline(l), rgb(ERROR).with_alpha(120))
+    r.draw_paragraph(l, Rect { x0: inside.x0, x1: inside.x1, y0: box.y0 + dots(10, s), y1: box.y1 }, text, look, 20, 3)
+    box.y1 + dots(14, s)
+}
+
+/// Names in one column and what stands behind them in another, under a line.
+fn Renderer.draw_fields(mut r: Renderer, l: Layout, room: Rect, fields: Vec<(str, str)>) needs { blood_sys.Font } {
+    let s = l.scale_120
+    if fields.len() == 0 || room.h() < dots(30, s) { return }
+    r.canvas.fill_rect(Rect.sized(room.x0, room.y0, room.w(), hairline(l).to_i32()), rgb(DIVIDER))
+    let small = text_style(.Regular, 13, l)
+    let wide: i32 = 0
+    for f in fields { wide = std.num.max(wide, r.fonts.measure(f.0, small)) }
+    let left = std.num.min(room.x0 + wide + dots(18, s), room.x0 + room.w() / 2)
+    let y = room.y0 + dots(12, s)
+    for f in fields {
+        if f.1.len() == 0 { continue }
+        r.draw_paragraph(l, Rect { y0: y, x1: left, ..room }, f.0, Look.plain(small, rgb(OUTLINE_BRIGHT)), 20, 1)
+        y = r.draw_paragraph(l, Rect { y0: y, x0: left, ..room }, f.1, Look.plain(small, rgb(ON_SURFACE)), 20, 3) + dots(5, s)
+    }
+}

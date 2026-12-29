@@ -70,7 +70,7 @@ pub fn Sources.refresh(mut s: Sources, kinds: u64) -> Vec<str> needs { blood_ipc
     if kinds & ProviderKind.T3Thread.bit() != 0 {
         // What was read before stays when this fails.
         if s.t3.refresh_settled() is .Stale { why } { notes.push(why.message()) }
-        s.threads = s.t3.entries(unix_now())
+        s.threads = s.t3.entries(unix_now(), s.session.home)
     }
     if kinds & ProviderKind.NiriWindow.bit() != 0 { s.read_windows(mut notes) }
     if kinds & ProviderKind.Clipboard.bit() != 0 && clip_dir(s.session) is .Some(dir) {
@@ -123,6 +123,21 @@ pub fn Sources.snapshot(s: Sources) -> Snapshot needs { std.sys.Clock } {
     let built = Snapshot.build(move all, s.usage, unix_now())
     built.rates = s.rates.clone()
     built
+}
+
+/// The images without a copy for the pane that are not among `known` yet, and where the copy goes.
+/// Adds them there, so that each is looked at once.
+fn Sources.unshrunk(s: Sources, mut known: Set<str>) -> Vec<(str, str)> needs { blood_ipc_sys.Ipc } {
+    let out: Vec<(str, str)> = []
+    for e in s.clips {
+        if e.detail is .Picture { path, small, .. } && known.insert(path.clone()) {
+            let st = blood_ipc_sys.stat(small) catch { std.os.Errno { .. } => { continue } }
+            if !st.exists { out.push((path.clone(), small.clone())) }
+        }
+    }
+    // Taken from the end, so the newest go first.
+    out.reverse()
+    out
 }
 
 /// Where uses are kept, or `.None` without an absolute directory to keep them in.

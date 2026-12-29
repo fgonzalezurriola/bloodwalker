@@ -318,7 +318,7 @@ test "T3 threads: what is listed, in what order, and how it links" {
         defer T3Source.close(move s)
         assert outcome(s.refresh()) == "updated"
         assert thread_ids(s) == "null-project a/b broken loose fork plain"
-        let entries = s.entries(1796083200)
+        let entries = s.entries(1796083200, "")
         assert entries.len() == 5
         assert entries[1].id == "t3:broken" && entries[1].subtitle == "Proyecto Ñ" && entries[1].keywords == "walker"
         assert entries[2].title == "Untitled thread" && entries[2].subtitle == ""
@@ -370,11 +370,11 @@ test "a new environment alone is a change" {
         // Same length, and the database is not touched.
         std.sys.write_text(file, "env-2\n")?
         assert outcome(s.refresh()) == "updated"
-        assert s.entries(0)[4].action is .OpenThread { url } && url == "t3code://threads/env-2/plain"
+        assert s.entries(0, "")[4].action is .OpenThread { url } && url == "t3code://threads/env-2/plain"
         assert outcome(s.refresh()) == "unchanged"
         std.sys.write_text(file, "")?
         assert outcome(s.refresh()).contains("environment-id")
-        assert s.entries(0).len() == 5
+        assert s.entries(0, "").len() == 5
         std.sys.write_text(file, "x".repeat(1025))?
         assert outcome(s.refresh()).contains("environment-id")
         std.sys.Fs.remove(file)?

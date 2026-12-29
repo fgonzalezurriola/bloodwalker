@@ -39,6 +39,10 @@ pub struct LauncherView {
     pub hints: Hints = .Open
     /// What the chosen result does that cannot be undone, while it waits to be asked for again.
     pub confirm: str = ""
+    /// More about the chosen result. `.None` leaves the pane beside the list empty.
+    pub preview: Option<Preview> = .None
+    /// Whether the list gives up half its width for that pane, in a window wide enough.
+    pub show_preview: bool = true
 }
 
 pub const PLACEHOLDER: str = "Search apps, T3 threads, windows..."
@@ -53,6 +57,10 @@ const LIST_PAD: u32 = 8
 /// A window shorter than this shows no hints, to leave room for results.
 const FOOTER_FROM: u32 = 200
 const RADIUS: u32 = 14
+/// A narrower window has no pane beside the list.
+const PANE_FROM: u32 = 720
+/// The list's share of a window with a pane, in percent.
+const LIST_SHARE: u32 = 49
 
 /// Where things are, in pixels of the canvas. The parts never overlap and never leave it, whatever
 /// size the compositor chose; the least important ones go first when there is no room.
@@ -61,11 +69,15 @@ pub struct Layout {
     pub card: Rect
     pub search: Rect
     pub list: Rect
+    /// Beside the list, from under the query down to the footer. Empty without a pane.
+    pub preview: Rect
     pub footer: Rect
     pub row_h: i32
     /// How many whole rows fit.
     pub visible: u64
     pub scale_120: u32
+    /// Whether there may be a pane, shown or not.
+    pub is_wide: bool
 }
 
 /// A side of the canvas: at least a pixel, and no longer than a canvas may be.
@@ -74,7 +86,11 @@ priv fn side(logical: u32, scale_120: u32) -> i32 { std.num.clamp(dots(logical, 
 /// `logical` pixels on the canvas, rounded.
 priv fn dots(logical: u32, scale_120: u32) -> i32 { std.num.min((logical.to_u64() * scale_120.to_u64() + 60) / 120, 1_000_000).to_i32() }
 
-pub fn Layout.compute(logical_w: u32, logical_h: u32, scale_120: u32) -> Layout {
+/// The layout with a pane beside the list, if the window is wide enough for one.
+pub fn Layout.compute(logical_w: u32, logical_h: u32, scale_120: u32) -> Layout { Layout.arrange(logical_w, logical_h, scale_120, true) }
+
+/// As `compute`, and without the pane unless `show_preview`. The same rows are visible either way.
+pub fn Layout.arrange(logical_w: u32, logical_h: u32, scale_120: u32, show_preview: bool) -> Layout {
     let w = side(logical_w, scale_120)
     let h = side(logical_h, scale_120)
     let card = Rect.sized(0, 0, w, h)
@@ -87,10 +103,14 @@ pub fn Layout.compute(logical_w: u32, logical_h: u32, scale_120: u32) -> Layout 
     // The rows sit in the middle of what is left, so that the space above and below them is even.
     let rows_h = visible * row_h
     let above = search_h + std.num.max(room - rows_h, 0) / 2
+    let is_wide = logical_w >= PANE_FROM
+    let line = std.num.max(dots(1, scale_120), 1)
+    let list_w = if is_wide && show_preview && room > line { std.num.clamp(dots(logical_w * LIST_SHARE / 100, scale_120), 1, w) } else { w }
     Layout {
-        card, row_h, visible: visible.to_u64(), scale_120
+        card, row_h, visible: visible.to_u64(), scale_120, is_wide
+        preview: if list_w < w { Rect.sized(list_w + line, search_h + line, w - list_w - line, room - line) } else { Rect.sized(w, search_h, 0, 0) }
         search: Rect.sized(0, 0, w, search_h)
-        list: if visible > 0 { Rect.sized(0, above, w, rows_h) } else { Rect.sized(0, search_h, w, room) }
+        list: if visible > 0 { Rect.sized(0, above, list_w, rows_h) } else { Rect.sized(0, search_h, list_w, room) }
         footer: Rect.sized(0, h - footer_h, w, footer_h)
     }
 }
@@ -110,11 +130,12 @@ pub linear struct Renderer {
     pub canvas: Canvas
     pub fonts: Fonts
     pub icons: IconCache
+    pub previews: PreviewCache
 }
 
 /// Opens the user's fonts. Pictures come from under `data_dirs`, best first.
 pub fn Renderer.open(data_dirs: Vec<str>) -> Renderer needs { blood_sys.Font } fails { blood_sys.FontError } {
-    Renderer { canvas: Canvas.new(0, 0), fonts: Fonts.open()?, icons: IconCache.new(data_dirs) }
+    Renderer { canvas: Canvas.new(0, 0), fonts: Fonts.open()?, icons: IconCache.new(data_dirs), previews: PreviewCache.new() }
 }
 
 pub fn Renderer.close(move r: Renderer) needs { blood_sys.Font } {
@@ -122,10 +143,24 @@ pub fn Renderer.close(move r: Renderer) needs { blood_sys.Font } {
     fonts.close()
 }
 
+/// Lets go of what takes the most memory and is quickly made again, for when nothing will be drawn for
+/// a while.
+pub fn Renderer.release_idle(mut r: Renderer) {
+    r.canvas.release()
+    r.previews.clear()
+    r.icons.forget_large()
+}
+
+/// Has `image` stand for a file at `path`, for pictures that are in none.
+pub fn Renderer.give_picture(mut r: Renderer, path: str, move image: Image) requires image.w > 0 && image.h > 0 {
+    r.icons.given.insert(path.clone(), image.clone())
+    r.previews.given.insert(path.clone(), image)
+}
+
 /// Draws `view` over the whole canvas, sized for `logical_w * logical_h` at `scale_120`. Each side is
 /// kept from 1 to `MAX_SIDE` pixels.
 pub fn Renderer.draw(mut r: Renderer, view: LauncherView, logical_w: u32, logical_h: u32, scale_120: u32) -> Layout needs { blood_sys.Font, std.sys.Fs } {
-    let l = Layout.compute(logical_w, logical_h, scale_120)
+    let l = Layout.arrange(logical_w, logical_h, scale_120, view.show_preview)
     r.canvas.resize(l.card.x1.to_u32(), l.card.y1.to_u32())
     // `draw_card` fills the whole interior with opaque SURFACE; only the four rounded corners need clearing.
     let corner = dots(RADIUS, scale_120) + 1
@@ -139,7 +174,13 @@ pub fn Renderer.draw(mut r: Renderer, view: LauncherView, logical_w: u32, logica
     }
     r.draw_card(l)
     r.draw_search(l, view)
-    if view.rows.len() == 0 { r.draw_empty(l, view.empty) } else { r.draw_rows(l, view) }
+    if view.rows.len() == 0 { r.draw_empty(l, view.empty) } else {
+        r.draw_rows(l, view)
+        if !l.preview.is_empty() {
+            r.canvas.fill_rect(Rect { x0: l.list.x1, x1: l.preview.x0, ..l.preview }, rgb(DIVIDER))
+            if view.preview is .Some(p) { r.draw_preview(l, p) }
+        }
+    }
     if view.confirm.len() > 0 { r.draw_question(l, view.confirm) } else if !l.footer.is_empty() { r.draw_footer(l, view) }
     // Over everything, so that no row covers the edge.
     r.canvas.stroke_rounded(l.card.rounded(dots(RADIUS, scale_120).to_f32()), hairline(l), rgb(OUTLINE))
@@ -224,7 +265,8 @@ priv fn tail_that_fits(mut f: Fonts, text: str, style: TextStyle, room: i32) -> 
 
 fn Renderer.draw_empty(mut r: Renderer, l: Layout, text: str) needs { blood_sys.Font } {
     let s = l.scale_120
-    let area = l.list
+    // Without a list there is nothing to stand beside, so this has the whole width.
+    let area = Rect { x1: l.card.x1, ..l.list }
     if area.h() < dots(24, s) { return }
     let old = r.canvas.clip_to(area)
     let style = text_style(.Regular, 15, l)
@@ -259,7 +301,7 @@ fn Renderer.draw_scrollbar(mut r: Renderer, l: Layout, view: LauncherView) {
     let steps = view.total - l.visible
     let from = l.list.y0 + ((track - tall).to_u64() * std.num.min(view.first, steps) / steps).to_i32()
     let wide = std.num.max(dots(3, s), 1)
-    r.canvas.fill_rounded(Rect.sized(l.card.x1 - wide - dots(3, s), from, wide, tall).rounded(wide.to_f32()), rgb(OUTLINE).with_alpha(150))
+    r.canvas.fill_rounded(Rect.sized(l.list.x1 - wide - dots(3, s), from, wide, tall).rounded(wide.to_f32()), rgb(OUTLINE).with_alpha(150))
 }
 
 /// How a row stands out. Being chosen wins over being under the pointer.
@@ -327,8 +369,24 @@ fn Renderer.draw_row(mut r: Renderer, l: Layout, at: Rect, row: RowView, slot: u
     }
 }
 
+/// The name or the path of the picture for `icon`, if it has one.
+priv fn picture_name(icon: Icon) -> str { match icon { .App { name } | .Window { name } => name.clone(), .Picture { path } => path.clone(), _ => "" } }
+
+/// As `draw_icon`, for the one large icon in the pane.
+fn Renderer.draw_large_icon(mut r: Renderer, at: Rect, icon: Icon) needs { std.sys.Fs } {
+    let name = picture_name(icon)
+    let kept: view LargeIcon = r.icons.get_large(name, at.w().to_u32())
+    if kept.image is .Some(image) {
+        let x = at.x0 + (at.w() - image.w.to_i32()) / 2
+        let y = at.y0 + (at.h() - image.h.to_i32()) / 2
+        r.canvas.draw_image(x, y, image.w, image.h, image.px)
+        return
+    }
+    draw_vector_icon(mut r.canvas, at, icon)
+}
+
 fn Renderer.draw_icon(mut r: Renderer, at: Rect, icon: Icon) needs { std.sys.Fs } {
-    let name = match icon { .App { name } | .Window { name } => name.clone(), .Picture { path } => path.clone(), _ => "" }
+    let name = picture_name(icon)
     if r.icons.get(name, at.w().to_u32()) is .Some(image) {
         let x = at.x0 + (at.w() - image.w.to_i32()) / 2
         let y = at.y0 + (at.h() - image.h.to_i32()) / 2
@@ -340,6 +398,8 @@ fn Renderer.draw_icon(mut r: Renderer, at: Rect, icon: Icon) needs { std.sys.Fs 
 
 const HINTS: [(str, str); 5] = [("⏎", "Open"), ("↑↓", "Navigate"), ("Ctrl+N/P", ""), ("F1-F4", "Quick"), ("Esc", "Close")]
 const ANSWER_HINTS: [(str, str); 3] = [("⏎", "Copy"), ("↑↓", "Navigate"), ("Esc", "Close")]
+/// Stands apart from the others at the right, where there may be a pane.
+const PANE_HINT: (str, str) = ("Tab", "Preview")
 const CLIPBOARD_HINTS: [(str, str); 4] = [("⏎", "Copy"), ("Ctrl+P", "Pin"), ("Ctrl+D", "Delete"), ("Esc", "Close")]
 
 /// Asks to be sure, across the bottom of the card even when it is too small for a footer.
@@ -379,6 +439,15 @@ fn Renderer.draw_footer(mut r: Renderer, l: Layout, view: LauncherView) needs { 
             if x + r.fonts.measure(hint.0, small) + gap + r.fonts.measure(hint.1, small) > end { break }
             x += r.fonts.draw(mut r.canvas, x, base, hint.0, [], Look.plain(small, rgb(ON_SURFACE)), end - x) + gap
             x += r.fonts.draw(mut r.canvas, x, base, hint.1, [], Look.plain(small, rgb(ON_SURFACE_VARIANT)), end - x) + dots(20, s)
+        }
+        if l.is_wide {
+            let gap = dots(6, s)
+            let word = end - r.fonts.measure(PANE_HINT.1, small)
+            let from = word - gap - r.fonts.measure(PANE_HINT.0, small)
+            if from >= x {
+                r.fonts.draw(mut r.canvas, from, base, PANE_HINT.0, [], Look.plain(small, rgb(ON_SURFACE_VARIANT)), end - from)
+                r.fonts.draw(mut r.canvas, word, base, PANE_HINT.1, [], Look.plain(small, rgb(OUTLINE_BRIGHT)), end - word)
+            }
         }
     }
     r.canvas.restore_clip(old)

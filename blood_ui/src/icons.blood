@@ -9,6 +9,13 @@ pub const PRIMARY: u32 = 0xFFDD33
 pub const SECONDARY: u32 = 0x96A6C8
 pub const ERROR: u32 = 0xF43841
 pub const OUTLINE: u32 = 0x646464
+/// As `OUTLINE`, for small letters that have to be read.
+const OUTLINE_BRIGHT: u32 = 0x8A8A92
+/// The line between the list and the pane beside it.
+const DIVIDER: u32 = 0x2E2E34
+/// The frame that a picture or a text stands in, and its edge.
+const WELL: u32 = 0x202024
+const WELL_EDGE: u32 = 0x34343C
 
 /// What stands beside a row.
 pub enum Icon {
@@ -167,6 +174,9 @@ struct IconCandidate {
     path: str
 }
 
+/// The one picture kept larger than a row shows it.
+struct LargeIcon { name: str = "", side: u32 = 0, image: Option<Image> = .None }
+
 /// Pictures of applications by name and size. It keeps up to 256, and also remembers which names
 /// lead nowhere.
 pub struct IconCache {
@@ -175,6 +185,10 @@ pub struct IconCache {
     /// Directories that hold pictures themselves, such as `/usr/share/pixmaps`.
     priv loose: Vec<str>
     priv known: Map<str, Option<Image>>
+    /// Alone, so that going down a long list leaves no trail of large pictures.
+    priv large: LargeIcon
+    /// Pictures that stand for files there are none of.
+    priv given: Map<str, Image>
     /// One-time directory listing of `.png` files under `themes` and `loose`, so missing names
     /// cost zero syscalls on keystrokes.
     priv indexed: bool
@@ -188,6 +202,8 @@ pub fn IconCache.new(data_dirs: Vec<str>) -> IconCache {
         themes: [std.path.join(d, "icons") for d in absolute]
         loose: [std.path.join(d, "pixmaps") for d in absolute]
         known: Map.new()
+        large: LargeIcon {}
+        given: Map.new()
         indexed: false
         index: Map.new()
     }
@@ -250,6 +266,18 @@ pub fn IconCache.get(mut c: IconCache, name: str, side: u32) -> Option<view Imag
     if slot is .Some(image) { .Some(image) } else { .None }
 }
 
+/// As `get`, for a size that only one picture at a time is shown at. Only the last is kept.
+fn IconCache.get_large(mut c: IconCache, name: str, side: u32) -> view LargeIcon needs { std.sys.Fs } requires side > 0 {
+    if c.large.name != name || c.large.side != side {
+        let image = c.load(name, side)
+        c.large = LargeIcon { name: name.clone(), side, image }
+    }
+    c.large
+}
+
+/// Lets go of the large picture.
+pub fn IconCache.forget_large(mut c: IconCache) { c.large = LargeIcon {} }
+
 /// Priority of a candidate within its `rank` for target `side`: smaller is better.
 /// Matches the exact lookup order: `s >= side` ascending, then `s < side` descending, then `size == 0`.
 priv fn size_order(cand_size: u32, side: u32) -> u32 {
@@ -259,6 +287,7 @@ priv fn size_order(cand_size: u32, side: u32) -> u32 {
 
 fn IconCache.load(mut c: IconCache, name: str, side: u32) -> Option<Image> needs { std.sys.Fs } {
     if name.len() == 0 || name.len() > 4096 { return .None }
+    if c.given.get_view(name) is .Some(m) { return .Some(m.fitted(side)) }
     if name.starts_with("/") { return read_icon(name, side) }
     // A name is one file, never a way to another directory.
     if name.contains("/") || name.starts_with(".") { return .None }
@@ -285,6 +314,11 @@ priv fn read_icon(path: str, side: u32) -> Option<Image> needs { std.sys.Fs } {
     if !path.ends_with(".png") { return .None }
     let file = std.sys.Fs.read_regular_bounded(path, MAX_ICON_FILE) catch { std.sys.IoError { .. } => { return .None } }
     let image = decode_png(file) catch { PngError.NotPng | PngError.Malformed | PngError.Unsupported | PngError.TooLarge => { return .None } }
-    let long = std.num.max(image.w, image.h)
-    .Some(image.scaled(std.num.max(image.w * side / long, 1), std.num.max(image.h * side / long, 1)))
+    .Some(image.fitted(side))
+}
+
+/// The picture with its longer side at `side`, whether that makes it smaller or larger.
+fn Image.fitted(m: Image, side: u32) -> Image requires side > 0 && m.w > 0 && m.h > 0 {
+    let long = std.num.max(m.w, m.h)
+    m.scaled(std.num.max(m.w * side / long, 1), std.num.max(m.h * side / long, 1))
 }

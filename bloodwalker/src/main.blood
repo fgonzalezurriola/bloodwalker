@@ -4,16 +4,16 @@ const USAGE: str = """
     usage: bloodwalker-tool query <text> [--provider NAME] [--mode MODE] [--limit N] [--niri-socket PATH|auto]
            bloodwalker-tool exec <id> [--dry-run] [--confirm] [--niri-socket PATH|auto] [--t3-bin PATH]
            bloodwalker-tool gui [--query TEXT] [--mode MODE] [--dry-run] [--niri-socket PATH|auto] [--t3-bin PATH]
-           bloodwalker-tool render-png <out.png> [--query TEXT] [--mode MODE] [--width 680] [--height 480]
-                                  [--scale 1.0] [--select N] [--enter] [--fixture] [--niri-socket PATH|auto]
+           bloodwalker-tool render-png <out.png> [--query TEXT] [--mode MODE] [--width 940] [--height 500]
+                                  [--scale 1.0] [--select N] [--enter] [--no-preview] [--fixture] [--niri-socket PATH|auto]
            bloodwalker-tool clip-ingest [--mime TYPE]
            bloodwalker-tool daemon [--niri-socket PATH|auto] [--t3-bin PATH]
            bloodwalker-tool bench [--items 10000] [--iters 200]
 
     MODE is all, apps, t3, windows, calc or clipboard; NAME is all, desktop, t3, windows, clipboard or
     system. `gui` opens the launcher once on the current Wayland session, `daemon` keeps it ready for
-    `bloodwalker`, and `render-png` draws it into a file, with made-up entries for --fixture and as after
-    one press of Enter for --enter. `clip-ingest` keeps what it reads in the clipboard's history, for:
+    `bloodwalker`, and `render-png` draws it into a file, with made-up entries for --fixture, as after one
+    press of Enter for --enter, and without the pane beside the list for --no-preview. `clip-ingest` keeps what it reads in the clipboard's history, for:
            wl-paste --watch bloodwalker-tool clip-ingest
            wl-paste --type image/png --watch bloodwalker-tool clip-ingest --mime image/png
     `exec` needs --confirm for what cannot be undone.
@@ -57,8 +57,9 @@ priv fn parse_args(argv: Vec<str>) -> Args fails { BadUsage } {
         if only_words || !arg.starts_with("--") { a.words.push(arg); continue }
         if arg == "--" { only_words = true; continue }
         if arg == "--dry-run" { a.dry_run = true; continue }
-        if arg == "--fixture" { a.fixture = true; continue }
+        if arg == "--fixture" { a.fixture = true; a.still.is_sample = true; continue }
         if arg == "--confirm" { a.confirm = true; continue }
+        if arg == "--no-preview" { a.still.is_plain = true; continue }
         if arg == "--enter" { a.still.is_entered = true; continue }
         if !VALUE_OPTIONS.any({ o => o == arg }) {
             fail BadUsage { why: "unknown option $arg" }

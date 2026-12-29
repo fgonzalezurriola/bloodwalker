@@ -37,7 +37,7 @@ pub fn resident_kib() -> u64 needs { Resident } {
     if Resident.resident_kib(mut kib) == 0 { kib } else { 0 }
 }
 
-/// Returns unused heap and arena pages to the OS.
+/// Returns unused heap pages, and those of the calling thread's arena, to the OS.
 pub fn trim_memory() needs { Resident } { Resident.trim_memory() }
 
 /// Signals as something to poll. Give it back with `close`.

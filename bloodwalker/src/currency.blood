@@ -458,9 +458,11 @@ priv fn exchange_entry(x: Exchange, to: u64, rates: RatesStore, now: i64) -> Opt
     let pair = if is_up { "1 $source = $per $target" } else { "1 $target = $per $source" }
     let given = with_commas(trim_zeros(std.text.fmt_f64_fixed(x.amount, if x.amount < 0.01 { 8 } else { 4 })))
     let text = show_money(value, to)
+    let origin = rates.origin(x.from, to, now)
     .Some(Entry {
         id: "fx:$source:$target", kind: .Calc, title: "${with_commas(text)} $target"
-        subtitle: "$given $source · $pair · ${rates.origin(x.from, to, now)}", action: .CopyText { text }
+        subtitle: "$given $source · $pair · $origin", action: .CopyText { text }
+        detail: .Money { given: "$given $source", rate: pair, origin }
     })
 }
 

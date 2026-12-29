@@ -166,7 +166,7 @@ test "the clipboard: newest first after the pinned, with ages, keys of its own a
     let l = Launcher.new(Snapshot.build(all_samples(), blood_fff.FrecencyStore.new(), 0), "", .Clipboard, SAMPLE_NOW)
     l.set_visible(7)
     let shown = l.view()
-    assert l.total() == 7 && shown.chip == "Clipboard" && shown.placeholder == "Search clipboard history..." && shown.hints == .Clipboard
+    assert l.total() == 8 && shown.chip == "Clipboard" && shown.placeholder == "Search clipboard history..." && shown.hints == .Clipboard
     assert [r.is_pinned for r in shown.rows] == [true, true, false, false, false, false, false]
     assert shown.rows[0].title == "fn main() -> u8 { 0 }" && shown.rows[0].subtitle == "1d ago · 3 lines"
     assert [r.subtitle.clone() for r in shown.rows][2..] == ["just now", "4m ago · 3 lines", "2h ago · PNG, 412 KB", "2h ago", "3d ago"]
@@ -177,12 +177,12 @@ test "the clipboard: newest first after the pinned, with ages, keys of its own a
     assert l.on_key('p', CTRL, "") == Outcome.Pin { entry } && l.on_key('d', CTRL, "") == Outcome.Delete { entry }
     let prefixed = Launcher.new(Snapshot.build(all_samples(), blood_fff.FrecencyStore.new(), 0), ":", .All, SAMPLE_NOW)
     prefixed.set_visible(7)
-    assert prefixed.total() == 7 && prefixed.view().hints == .Clipboard && prefixed.on_key('p', CTRL, "") is .Pin { .. }
+    assert prefixed.total() == 8 && prefixed.view().hints == .Clipboard && prefixed.on_key('p', CTRL, "") is .Pin { .. }
     let elsewhere = sample_launcher("")
     elsewhere.step(1)
     assert elsewhere.on_key('d', CTRL, "") == .Idle && elsewhere.on_key('p', CTRL, "") == .Redraw && elsewhere.selected == 0
     // Beyond the first line there is more to find, but not in what a clip says of itself.
-    write(mut l, "nandu")
+    write(mut l, "'nandu")
     assert l.total() == 1
     l.on_key('u', CTRL, "")
     write(mut l, "'3 lines")

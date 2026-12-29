@@ -41,6 +41,10 @@ pub struct StillOptions {
     pub now: i64 = 0
     /// Presses Enter once, to show what it asks.
     pub is_entered: bool = false
+    /// Leaves out the pane beside the list.
+    pub is_plain: bool = false
+    /// Has the made-up entries' picture at hand.
+    pub is_sample: bool = false
 }
 
 /// More pixels than a still may have, though each side alone is allowed.
@@ -52,7 +56,9 @@ pub fn render_still(move snapshot: Snapshot, query: str, o: StillOptions, sessio
     if layout.card.w().to_u64() * layout.card.h().to_u64() > MAX_STILL_PIXELS { fail DisplayError { why: "a picture that large is not drawn" } }
     let r = open_renderer(session)?
     defer blood_ui.Renderer.close(move r)
+    if o.is_sample { r.give_picture(SAMPLE_PICTURE, sample_picture()) }
     let l = Launcher.new(move snapshot, query, o.mode, o.now)
+    l.shows_preview = !o.is_plain
     l.set_visible(layout.visible)
     l.step(o.select.to_i64())
     if o.is_entered { l.on_key(KEY_RETURN, blood_sys.Modifiers.from_bits(0), "") }

@@ -8,7 +8,11 @@ priv fn sample_app(name: str, comment: str, words: str) -> Entry {
 }
 
 priv fn sample_thread(n: u64, title: str, project: str, recency: u32) -> Entry {
-    Entry { id: "t3:sample-$n", kind: .T3Thread, title: title.clone(), subtitle: project.clone(), recency, action: .OpenThread { url: "t3code://threads/sample/$n" } }
+    Entry {
+        id: "t3:sample-$n", kind: .T3Thread, title: title.clone(), subtitle: project.clone(), recency
+        detail: .Thread { workspace: "~/dev/$project", updated_at: SAMPLE_NOW - (n * n * 1500).to_i64() }
+        action: .OpenThread { url: "t3code://threads/sample/$n" }
+    }
 }
 
 priv fn sample_window(id: u64, title: str, app_id: str) -> Entry {
@@ -60,10 +64,61 @@ pub fn sample_snapshot() -> Snapshot {
     s
 }
 
-/// A made-up clipboard, with one picture that cannot be read.
+const SAMPLE_CODE: str = """
+    /// Draws text in lines no wider than the pane. Its own breaks stay, and what is too wide breaks between words.
+    pub fn wrap(text: str, room: i32) -> Vec<str> {
+    \tlet lines: Vec<str> = []
+    \tfor line in text.split("\\n") {
+    \t\tlines.push(line.clone())
+    \t}
+    \tlines
+    }
+
+    // Příliš žluťoučký kůň, año nuevo, straße
+    // https://wayland.app/protocols/fractional-scale-v1#wp_fractional_scale_v1:event:preferred_scale
+    """
+
+/// Stands for the made-up picture's file.
+pub const SAMPLE_PICTURE: str = "sample:picture"
+
+/// A made-up picture of a window on a desk, with lines and letters' worth of detail to lose.
+pub fn sample_picture() -> blood_ui.Image {
+    let c = blood_ui.Canvas.new(1152, 648)
+    // Dusk, darker at the top.
+    for y in 0i32..648 {
+        let t = (y * 255 / 647).to_u32()
+        let sky = ((38 + t * 150 / 255) << 16) | ((44 + t * 60 / 255) << 8) | (92 + t * 20 / 255)
+        c.fill_rect(blood_ui.Rect.sized(0, y, 1152, 1), blood_ui.rgb(sky))
+    }
+    c.fill_circle(900.0, 190.0, 64.0, blood_ui.rgb(0xFFD27A))
+    for i in 0i32..7 { c.line((i * 210).to_f32() - 160.0, 700.0, (i * 210).to_f32() + 40.0, 430.0 + (i % 3 * 46).to_f32(), 190.0, blood_ui.rgb(0x2B2F4A)) }
+    let frame = blood_ui.Rect.sized(120, 84, 760, 480).rounded(14.0)
+    c.fill_rounded(frame, blood_ui.rgb(0x16181D))
+    c.fill_rect(blood_ui.Rect.sized(120, 124, 760, 1), blood_ui.rgb(0x343843))
+    c.fill_rect(blood_ui.Rect.sized(280, 125, 1, 439), blood_ui.rgb(0x343843))
+    for dot in [(146i32, 0xF4605Au32), (170, 0xF5BE4F), (194, 0x62C655)] { c.fill_circle(dot.0.to_f32(), 104.0, 7.0, blood_ui.rgb(dot.1)) }
+    let inks: [u32; 5] = [0xFFDD33, 0x96A6C8, 0x95A99F, 0xE4E4EF, 0xF4605A]
+    let indents: [i32; 7] = [0, 1, 1, 2, 2, 1, 0]
+    for i in 0i32..14 {
+        let y = 146 + i * 28
+        c.fill_rounded(blood_ui.Rect.sized(140, y, 60 + i * 37 % 64, 9).rounded(4.5), blood_ui.rgb(if i == 3 { 0xFFDD33 } else { 0x4A5060 }))
+        c.fill_rounded(blood_ui.Rect.sized(300, y, 14, 9).rounded(3.0), blood_ui.rgb(0x3A3F4B))
+        let x = 332 + indents[(i % 7).to_u64()] * 28
+        for k in 0..2 + i * 5 % 4 {
+            let wide = 36 + (i * 53 + k * 71) % 88
+            c.fill_rounded(blood_ui.Rect.sized(x, y, wide, 9).rounded(4.5), blood_ui.rgb(inks[((i + k * 2) % 5).to_u64()]))
+            x += wide + 12
+        }
+    }
+    c.stroke_rounded(frame, 1.0, blood_ui.rgb(0x4A5060))
+    blood_ui.Image { w: c.w, h: c.h, px: c.px }
+}
+
+/// A made-up clipboard, with one picture that stands for no file.
 pub fn sample_clips() -> Vec<Entry> {
     let image = Entry {
         id: "clip:sample-3", kind: .Clipboard, title: "Image", subtitle: "PNG, 412 KB", keywords: "image picture png", stamp: SAMPLE_NOW - 7500
+        icon: SAMPLE_PICTURE, detail: .Picture { path: SAMPLE_PICTURE, small: "", bytes: 421888 }
         recency: 97, action: .CopyClip { id: "sample-3" }
     }
     [
@@ -74,6 +129,7 @@ pub fn sample_clips() -> Vec<Entry> {
         sample_clip(5, 90000, true, "fn main() -> u8 {\n    0\n}")
         sample_clip(6, 260000, false, "git commit --amend --no-edit")
         sample_clip(7, 400000, true, "Calle Mayor 42, 28013 Madrid")
+        sample_clip(8, 500000, false, SAMPLE_CODE)
     ]
 }
 

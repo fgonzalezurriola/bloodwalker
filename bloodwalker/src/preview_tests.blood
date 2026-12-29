@@ -1,0 +1,120 @@
+namespace bloodwalker
+
+priv fn sample_view_of(typed: str, mode: Mode, place: i64) -> blood_ui.LauncherView {
+    let l = Launcher.new(sample_snapshot(), typed, mode, SAMPLE_NOW)
+    l.set_visible(7)
+    l.step(place)
+    l.view()
+}
+
+/// The parts of a `Detail`, on one line.
+priv fn told_of(v: blood_ui.LauncherView) -> str {
+    match v.preview {
+        .Some(.Detail { title, body, fields, warning, is_hero, .. }) => {
+            let out = "$title|$body|"
+            for f in fields { out.push("${f.0}=${f.1};") }
+            "$out|$warning|$is_hero"
+        }
+        .Some(.Text { body, mono, meta, is_pinned, .. }) => "$body|$mono|$meta|$is_pinned"
+        .Some(.Image { path, label, meta, is_pinned, .. }) => "$path|$label|$meta|$is_pinned"
+        .None => "nothing"
+    }
+}
+
+test "every kind of entry says more in the pane" {
+    assert told_of(sample_view_of("flaky", .All, 0)) == "Fix the flaky checkout test that only fails on Tuesdays when the cache is cold||Project=web-game;Workspace=~/dev/web-game;Updated=15h ago;||false"
+    assert told_of(sample_view_of("firefox", .Apps, 0)) == "Firefox|Browse the World Wide Web|Command=/bin/true;Type=Application;||false"
+    // An application that says nothing of itself leaves the pane alone.
+    assert told_of(sample_view_of("settings", .Apps, 0)) == "nothing"
+    assert told_of(sample_view_of("firefox", .Windows, 0)) == "Árbol genealógico – Mozilla Firefox||App=org.mozilla.firefox;Window=#12;||false"
+    assert told_of(sample_view_of("> reboot", .All, 0)) == "Reboot|Close everything and start again||This cannot be undone. It takes Enter twice.|false"
+    assert told_of(sample_view_of("> lock", .All, 0)) == "Lock Screen|Ask for the password to go on|||false"
+    assert told_of(sample_view_of("6*7", .All, 0)) == "42|6*7 =|||true"
+    assert told_of(sample_view_of("500czk eur", .All, 0)) == "19.86 EUR|500 CZK =|Rate=1 EUR = 25.18 CZK;Date=2027-01-15;||true"
+    assert told_of(sample_view_of("zzzznotfound", .All, 0)) == "nothing"
+}
+
+test "clips show their own lines, or their picture" {
+    assert told_of(sample_view_of("", .Clipboard, 0)) == "fn main() -> u8 {\n    0\n}|true|3 lines · 25 B · 1d ago|true"
+    assert told_of(sample_view_of("", .Clipboard, 2)) == "~/.blood/bin/blood test --release|true|1 line · 33 B · just now|false"
+    assert told_of(sample_view_of("", .Clipboard, 4)) == "$SAMPLE_PICTURE|Image|PNG · 412 KB · 2h ago|false"
+    assert start_of("\n \t\n    indented\n\n") == "    indented" && start_of(" \n") == "" && start_of("a") == "a"
+    let long = start_of("ž".repeat(4000))
+    assert long.len() <= MAX_CLIP_START + 3 && long.ends_with("ž…")
+    for c in [(0u64, "0 B"), (1023, "1023 B"), (1229, "1.2 KB"), (281600, "275 KB"), (3145728, "3.0 MB")] { assert show_size(c.0) == c.1 }
+}
+
+test "home is short, and only home" {
+    for c in [("/home/a/dev/x", "~/dev/x"), ("/home/a", "~"), ("/home/ab/x", "/home/ab/x"), ("/srv", "/srv"), ("", "")] { assert short_path(c.0, "/home/a") == c.1 }
+    assert short_path("/x", "") == "/x" && short_path("/x", "/") == "/x"
+}
+
+test "Tab puts the pane away and brings it back" {
+    let l = sample_launcher("fire")
+    assert l.view().show_preview && l.view().preview is .Some(_)
+    assert l.on_key(KEY_TAB, PLAIN, "\t") == .Redraw && l.query == "fire"
+    assert !l.view().show_preview && l.view().preview is .None
+    // It stays as it was left, through typing and the next opening.
+    write(mut l, "f")
+    l.reset(.All, 0)
+    assert !l.view().show_preview
+    assert l.on_key(KEY_TAB, CTRL, "") == .Idle && !l.view().show_preview
+    assert l.on_key(KEY_TAB, PLAIN, "") == .Redraw && l.view().preview is .Some(_)
+    // It takes a question back, as any key does.
+    let asked = system_launcher("> Reboot")
+    asked.on_key(KEY_RETURN, PLAIN, "")
+    assert asked.on_key(KEY_TAB, PLAIN, "") == .Redraw && asked.view().confirm == ""
+}
+
+test "the pane follows the choice in a still, and can be left out" {
+    provide { Screen } {
+        let o = StillOptions { mode: .Clipboard, now: SAMPLE_NOW, select: 4, is_sample: true }
+        let shown = render_still(sample_snapshot(), "", o, Session {})?
+        assert shown.w == 940 && shown.h == 500 && shown.hash == render_still(sample_snapshot(), "", o, Session {})?.hash
+        assert shown.hash != render_still(sample_snapshot(), "", StillOptions { is_sample: false, ..o }, Session {})?.hash
+        assert shown.hash != render_still(sample_snapshot(), "", StillOptions { is_plain: true, ..o }, Session {})?.hash
+        assert shown.hash != render_still(sample_snapshot(), "", StillOptions { select: 3, ..o }, Session {})?.hash
+    }
+}
+
+test "large images are kept with a copy for the pane, made later for old ones, and both go together" {
+    provide { Clips, blood_sys.Sqlite } {
+        let t = std.r#test.TempDir.with_prefix("bw-previews")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let session = Session { data_home: t.path().clone() }
+        let .Some(dir) = clip_dir(session) else { assert false; return }
+        ingest_clip(dir, "image/png", picture(1440, 700), 10)?
+        ingest_clip(dir, "image/png", picture(PREVIEW_SIDE, 10), 20)?
+        let clips = ClipStore.load(dir)?.clips
+        let small = preview_path(clips[1], dir)
+        let made = blood_ui.decode_picture(std.sys.Fs.read(small)?)?
+        assert made.w == 720 && made.h == 350 && std.sys.Fs.stat(small)?.mode & 0o777 == 0o600
+        // One that is no larger than its copy would be has none.
+        assert !std.sys.Fs.exists(preview_path(clips[0], dir))?
+        let .Some(path) = clips[1].image_path(dir) else { assert false; return }
+        assert ClipStore.load(dir)?.entries(dir)[1].detail is .Picture { path: p, small: s, bytes } && p == path && s == small && bytes > 0
+
+        // As a history from before has it.
+        std.sys.Fs.remove(small)?
+        std.sys.Fs.remove_tree("$dir/images/previews")?
+        let kept = ClipStore.load(dir)?.entries(dir)
+        let s = Sources.new(session)
+        defer Sources.close(move s)
+        s.clips = kept
+        let known: Set<str> = Set.new()
+        let waiting = s.unshrunk(mut known)
+        assert waiting.len() == 2 && s.unshrunk(mut known).len() == 0
+        for w in waiting { shrink_picture(w.0, w.1)? }
+        assert std.bytes.cmp(std.sys.Fs.read(small)?, made.to_png()) == .Equal
+        assert std.sys.Fs.list("$dir/images/previews")?.len() == 1
+        let again: Set<str> = Set.new()
+        assert s.unshrunk(mut again).len() == 1
+        // Not a picture any more, and gone altogether.
+        std.sys.Fs.write("$dir/bad.png", [1u8, 2, 3])?
+        shrink_picture("$dir/bad.png", "$dir/images/previews/bad.png")?
+        assert !std.sys.Fs.exists("$dir/images/previews/bad.png")? && (try shrink_picture("$dir/none.png", small)).is_err()
+
+        assert delete_clip(dir, clips[1].id)?
+        assert !std.sys.Fs.exists(small)? && !std.sys.Fs.exists(path)?
+    }
+}

@@ -241,3 +241,65 @@ pub fn Fonts.draw(mut f: Fonts, mut c: Canvas, x: i32, y: i32, text: str, spans:
     }
     (now - x * 64 + 63) / 64
 }
+
+/// What a tab reaches to: the next multiple of this many characters.
+const TAB_STOP: u64 = 4
+
+/// `text` in lines no wider than `room` pixels and no more than `most` of them. Its own line breaks
+/// stay, tabs become spaces, and what is too wide breaks between words, or inside one that is wider than
+/// a whole line. When not everything fits, the last line ends in `…`.
+pub fn Fonts.wrap(mut f: Fonts, text: str, style: TextStyle, room: i32, most: u64) -> Vec<str> needs { blood_sys.Font } {
+    let lines: Vec<str> = []
+    if room <= 0 || most == 0 { return lines }
+    let limit = room.saturating_mul(64)
+    let end = text.trim_end_view().len()
+    let line = ""
+    let pen: i32 = 0
+    let column: u64 = 0
+    // How much of the line may stay when the rest has to go to the next.
+    let keep: u64 = 0
+    let at: u64 = 0
+    while at < end {
+        if lines.len() == most { f.end_in_dots(mut lines, style, room); return lines }
+        let d = std.text.decode_char(text, at)
+        at += d.len
+        if d.c == '\r' { continue }
+        if d.c == '\n' { lines.push(std.mem.take(mut line)); pen = 0; column = 0; keep = 0; continue }
+        let ch = drawable(d.c)
+        let advance = f.glyph(style, ch).m.advance
+        for _ in 0..if d.c == '\t' { TAB_STOP - column % TAB_STOP } else { 1 } {
+            if pen.saturating_add(advance) > limit && line.len() > 0 {
+                // A space that does not fit is the break itself.
+                let cut = if ch == ' ' || keep == 0 { line.len() } else { keep }
+                let rest = line[cut..].clone()
+                lines.push(line[0..cut].trim_end())
+                line = rest
+                pen = f.walk(line, [], Look.plain(style, rgb(0)), line.len())
+                keep = 0
+                if ch == ' ' { break }
+                if lines.len() == most { f.end_in_dots(mut lines, style, room); return lines }
+            }
+            line.push_char(std.text.Char(ch))
+            pen = pen.saturating_add(advance)
+            column += 1
+            // The spaces that a line starts with are no place to break it.
+            if ch == ' ' && line.trim_view().len() > 0 { keep = line.len() }
+        }
+    }
+    if line.len() > 0 { if lines.len() < most { lines.push(line) } else { f.end_in_dots(mut lines, style, room) } }
+    lines
+}
+
+/// Puts `…` at the end of the last line, in place of as much as it takes.
+fn Fonts.end_in_dots(mut f: Fonts, mut lines: Vec<str>, style: TextStyle, room: i32) needs { blood_sys.Font } {
+    let .Some(last) = lines.try_pop() else { return }
+    last.push("…")
+    let n = f.fit(last, [], Look.plain(style, rgb(0)), room)
+    if n < last.len() {
+        // What fits has room for the dots after it.
+        let kept = last[0..n].clone()
+        kept.push("…")
+        last = kept
+    }
+    lines.push(last)
+}

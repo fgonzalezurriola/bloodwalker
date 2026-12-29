@@ -521,5 +521,18 @@ int32_t bw_resident_kib(uint64_t *out) {
     return 0;
 }
 
-/* Asks glibc to return unused freed heap and thread-arena pages back to the kernel. */
-void bw_trim_memory(void) { (void)malloc_trim(0); }
+/* What the Blood runtime sets M_TRIM_THRESHOLD to when it starts. */
+#define RUNTIME_TRIM_THRESHOLD 0x4020000
+
+/* Asks glibc to return freed heap and arena pages to the kernel. malloc_trim leaves out what is free
+ * at the top of a thread's arena, which may be tens of MiB after pictures were decoded there. That
+ * goes back only when its thread frees a block of 64 KiB or more with the top over the threshold, so
+ * lower it for a moment and free one. The runtime's own is far too high for that, but spares busy
+ * threads from asking for the same pages again and again. */
+void bw_trim_memory(void) {
+    (void)mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+    void *volatile block = malloc(128 * 1024);
+    free(block);
+    (void)malloc_trim(0);
+    (void)mallopt(M_TRIM_THRESHOLD, RUNTIME_TRIM_THRESHOLD);
+}

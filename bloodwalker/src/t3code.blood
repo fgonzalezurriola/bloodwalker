@@ -280,8 +280,8 @@ pub fn thread_link(environment: str, thread: str) -> Option<str> {
     .Some(out)
 }
 
-/// One launcher entry per thread that a link can reach.
-pub fn T3Source.entries(s: T3Source, now: i64) -> Vec<Entry> {
+/// One launcher entry per thread that a link can reach. Workspaces under `home` are shown from there.
+pub fn T3Source.entries(s: T3Source, now: i64, home: str) -> Vec<Entry> {
     let out: Vec<Entry> = []
     for t in s.threads {
         let .Some(url) = thread_link(s.environment, t.id) else { continue }
@@ -293,6 +293,7 @@ pub fn T3Source.entries(s: T3Source, now: i64) -> Vec<Entry> {
             // Only the last folder: the rest of the path is the same for most projects.
             keywords: std.path.file_name(t.workspace) ?? ""
             recency: if t.updated_at > 0 { recency_bucket(now - t.updated_at) } else { 0 }
+            detail: .Thread { workspace: short_path(t.workspace, home), updated_at: t.updated_at }
             action: .OpenThread { url }
         })
     }
