@@ -1,0 +1,353 @@
+{
+  "meta": {
+    "cpu": "AMD Ryzen 5 4600H (6C/12T, Zen 2)",
+    "kernel": "7.4.0-6-cachyos",
+    "compositor": "niri 26.04 (isolated Xvfb 1920x1080, transparent Wayland wire proxy)",
+    "walker_version": "2.17.2",
+    "elephant_version": "2.22.1 (4 matching providers: desktopapplications, clipboard, calc, windows)",
+    "bloodwalker_commit": "f47aad4",
+    "trials_warm": 30,
+    "warmup_warm": 5,
+    "trials_cold": 5,
+    "keystrokes_measured": 38
+  },
+  "static": {
+    "walker_elephant_4_providers_bytes": 132708352,
+    "walker_elephant_11_pkg_arch_bytes": 258086000,
+    "bloodwalker_3_binaries_bytes": 3519192,
+    "bloodwalker_cli_bytes": 370744,
+    "bloodwalkerd_bytes": 1422144,
+    "walker_ldd_count": 144,
+    "bloodwalker_cli_ldd_count": 3,
+    "bloodwalkerd_ldd_count": 14
+  },
+  "walker_cairo": {
+    "gsk_renderer": "cairo",
+    "cold_start_ms": {
+      "n": 5,
+      "p50": 280.811,
+      "p95": 318.84,
+      "p99": 323.747,
+      "min": 249.48,
+      "max": 324.973,
+      "mean": 283.687
+    },
+    "cli_toggle_open_ms": {
+      "n": 30,
+      "p50": 52.241,
+      "p95": 68.82,
+      "p99": 70.332,
+      "min": 43.305,
+      "max": 70.812,
+      "mean": 54.682
+    },
+    "cli_toggle_close_ms": {
+      "n": 30,
+      "p50": 56.189,
+      "p95": 67.339,
+      "p99": 69.074,
+      "min": 39.525,
+      "max": 69.497,
+      "mean": 55.628
+    },
+    "wire_warm_open_to_commit_ms": {
+      "n": 30,
+      "p50": 78.798,
+      "p95": 95.233,
+      "p99": 97.446,
+      "min": 55.1,
+      "max": 98.335,
+      "mean": 77.873
+    },
+    "wire_keystroke_to_commit_ms": {
+      "n": 38,
+      "p50": 26.001,
+      "p95": 38.598,
+      "p99": 42.646,
+      "min": 1.783,
+      "max": 45.002,
+      "mean": 26.787
+    },
+    "mem_idle_before": {
+      "rss_kib": 133312,
+      "pss_kib": 108581,
+      "private_dirty_kib": 94860,
+      "threads": 24,
+      "fds": 21
+    },
+    "mem_idle_after": {
+      "rss_kib": 162052,
+      "pss_kib": 128933,
+      "private_dirty_kib": 110772,
+      "threads": 35,
+      "fds": 26
+    },
+    "mem_walker_after": {
+      "rss_kib": 75872,
+      "pss_kib": 44775,
+      "private_dirty_kib": 26628,
+      "threads": 18,
+      "fds": 15
+    },
+    "mem_elephant_after": {
+      "rss_kib": 86180,
+      "pss_kib": 84158,
+      "private_dirty_kib": 84144,
+      "threads": 17,
+      "fds": 11
+    }
+  },
+  "walker_default": {
+    "gsk_renderer": "default",
+    "cold_start_ms": {
+      "n": 1,
+      "p50": 1262.11,
+      "p95": 1262.11,
+      "p99": 1262.11,
+      "min": 1262.11,
+      "max": 1262.11,
+      "mean": 1262.11
+    },
+    "cli_toggle_open_ms": {
+      "n": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "min": 0.0,
+      "max": 0.0,
+      "mean": 0.0
+    },
+    "cli_toggle_close_ms": {
+      "n": 30,
+      "p50": 45.658,
+      "p95": 52.905,
+      "p99": 65.976,
+      "min": 38.552,
+      "max": 71.074,
+      "mean": 46.106
+    },
+    "wire_warm_open_to_commit_ms": {
+      "n": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "min": 0.0,
+      "max": 0.0,
+      "mean": 0.0
+    },
+    "wire_keystroke_to_commit_ms": {
+      "n": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "min": 0.0,
+      "max": 0.0,
+      "mean": 0.0
+    },
+    "mem_idle_before": {
+      "rss_kib": 84052,
+      "pss_kib": 82031,
+      "private_dirty_kib": 82016,
+      "threads": 15,
+      "fds": 10
+    },
+    "mem_idle_after": {
+      "rss_kib": 84052,
+      "pss_kib": 82032,
+      "private_dirty_kib": 82016,
+      "threads": 15,
+      "fds": 10
+    },
+    "mem_walker_after": {
+      "rss_kib": 0,
+      "pss_kib": 0,
+      "private_dirty_kib": 0,
+      "threads": 0,
+      "fds": 0
+    },
+    "mem_elephant_after": {
+      "rss_kib": 84052,
+      "pss_kib": 82032,
+      "private_dirty_kib": 82016,
+      "threads": 15,
+      "fds": 10
+    }
+  },
+  "bloodwalker_parity": {
+    "with_t3": false,
+    "cold_start_ms": {
+      "n": 5,
+      "p50": 60.472,
+      "p95": 76.195,
+      "p99": 76.491,
+      "min": 58.748,
+      "max": 76.565,
+      "mean": 66.07
+    },
+    "cli_toggle_open_ms": {
+      "n": 30,
+      "p50": 1.751,
+      "p95": 2.108,
+      "p99": 2.199,
+      "min": 0.987,
+      "max": 2.227,
+      "mean": 1.709
+    },
+    "cli_toggle_close_ms": {
+      "n": 30,
+      "p50": 2.262,
+      "p95": 2.578,
+      "p99": 3.188,
+      "min": 1.366,
+      "max": 3.432,
+      "mean": 2.178
+    },
+    "wire_warm_open_to_commit_ms": {
+      "n": 30,
+      "p50": 7.198,
+      "p95": 8.079,
+      "p99": 8.194,
+      "min": 4.626,
+      "max": 8.205,
+      "mean": 6.931
+    },
+    "wire_keystroke_to_commit_ms": {
+      "n": 38,
+      "p50": 1.122,
+      "p95": 1.298,
+      "p99": 1.34,
+      "min": 0.679,
+      "max": 1.363,
+      "mean": 1.098
+    },
+    "mem_idle_before": {
+      "rss_kib": 12324,
+      "pss_kib": 4426,
+      "private_dirty_kib": 2504,
+      "threads": 4,
+      "fds": 10
+    },
+    "mem_idle_after": {
+      "rss_kib": 12576,
+      "pss_kib": 4678,
+      "private_dirty_kib": 2756,
+      "threads": 4,
+      "fds": 10
+    },
+    "daemon_stats": {
+      "visible": false,
+      "mode": "all",
+      "connected": true,
+      "uptime_s": 9,
+      "rss_kib": 12576,
+      "opens": 36,
+      "open_commit_ms": 4.86,
+      "open_present_ms": 8.077,
+      "keys": 42,
+      "key_commit_ms": 0.91,
+      "key_commit_avg_ms": 1.373,
+      "key_work_ms": 0.843,
+      "key_work_avg_ms": 1.309,
+      "frames": 114,
+      "presented": 114,
+      "discarded": 0,
+      "refresh_ms": 0.136,
+      "entries": {
+        "apps": 119,
+        "t3": 0,
+        "windows": 0,
+        "clipboard": 0,
+        "system": 6
+      }
+    }
+  },
+  "bloodwalker_with_t3": {
+    "with_t3": true,
+    "cold_start_ms": {
+      "n": 5,
+      "p50": 52.177,
+      "p95": 54.462,
+      "p99": 54.475,
+      "min": 41.589,
+      "max": 54.479,
+      "mean": 50.341
+    },
+    "cli_toggle_open_ms": {
+      "n": 30,
+      "p50": 1.878,
+      "p95": 2.113,
+      "p99": 2.316,
+      "min": 1.222,
+      "max": 2.399,
+      "mean": 1.789
+    },
+    "cli_toggle_close_ms": {
+      "n": 30,
+      "p50": 2.174,
+      "p95": 3.022,
+      "p99": 3.736,
+      "min": 1.137,
+      "max": 3.965,
+      "mean": 2.17
+    },
+    "wire_warm_open_to_commit_ms": {
+      "n": 30,
+      "p50": 7.471,
+      "p95": 8.93,
+      "p99": 9.54,
+      "min": 5.187,
+      "max": 9.713,
+      "mean": 7.435
+    },
+    "wire_keystroke_to_commit_ms": {
+      "n": 38,
+      "p50": 1.013,
+      "p95": 1.414,
+      "p99": 1.513,
+      "min": 0.43,
+      "max": 1.534,
+      "mean": 0.982
+    },
+    "mem_idle_before": {
+      "rss_kib": 15796,
+      "pss_kib": 7028,
+      "private_dirty_kib": 4892,
+      "threads": 4,
+      "fds": 13
+    },
+    "mem_idle_after": {
+      "rss_kib": 18208,
+      "pss_kib": 9400,
+      "private_dirty_kib": 7240,
+      "threads": 4,
+      "fds": 13
+    },
+    "daemon_stats": {
+      "visible": false,
+      "mode": "all",
+      "connected": true,
+      "uptime_s": 9,
+      "rss_kib": 18208,
+      "opens": 36,
+      "open_commit_ms": 3.652,
+      "open_present_ms": 7.112,
+      "keys": 42,
+      "key_commit_ms": 0.871,
+      "key_commit_avg_ms": 0.921,
+      "key_work_ms": 0.811,
+      "key_work_avg_ms": 0.866,
+      "frames": 120,
+      "presented": 120,
+      "discarded": 0,
+      "refresh_ms": 3.721,
+      "entries": {
+        "apps": 119,
+        "t3": 992,
+        "windows": 0,
+        "clipboard": 0,
+        "system": 6
+      }
+    }
+  },
+  "blood_fff_10k_raw": "10000 items, 200 iterations per query, limit 64, times in ms\nindex build    4.884\n\nquery             p50      p95      p99      max  matches  allocs\nempty           0.026    0.031    0.040    0.045    10000       0\n1 char          0.041    0.058    0.064    0.067    10000       0\n2 chars         0.306    0.378    0.425    0.430     9001       0\nshort           0.398    0.476    0.501    0.518     2296       0\nword            0.317    0.376    0.418    0.423      976       0\nfuzzy           0.427    0.482    0.528    0.535      530       0\nmulti-token     0.025    0.034    0.036    0.038        5       0\nnon-ASCII       0.182    0.206    0.241    0.255       53       0\nCJK             0.059    0.080    0.092    0.107      772       0\nphrase          0.240    0.309    0.375    0.406      281       0\nmiss            0.007    0.011    0.018    0.025        0       0\nlong title      0.016    0.020    0.026    0.027        1       0\nall             0.174    0.429    0.476    0.535\n"
+}

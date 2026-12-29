@@ -1,178 +1,217 @@
 #!/usr/bin/env python3
-"""Render the Walker + Elephant vs bloodwalker comparison graphic to PNG."""
+"""Render docs/assets/walker-vs-bloodwalker.png from docs/bench-results.json.
 
+Every number in the figure, including the ratios, is computed from the JSON that
+scripts/bench_compare.py writes. Needs rsvg-convert, Noto Sans and Noto Sans Mono.
+"""
+
+import json
 import pathlib
 import subprocess
-import tempfile
+from html import escape
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+DATA = ROOT / "docs" / "bench-results.json"
 OUT = ROOT / "docs" / "assets" / "walker-vs-bloodwalker.png"
 
-SVG = r'''<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="880" viewBox="0 0 1440 880">
-  <defs>
-    <style>
-      .sans { font-family: "Noto Sans", sans-serif; }
-      .mono { font-family: "Noto Sans Mono", monospace; }
-    </style>
-    <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#1a1a1d"/>
-      <stop offset="100%" stop-color="#141416"/>
-    </linearGradient>
-    <linearGradient id="barYellow" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#ffdd33"/>
-      <stop offset="100%" stop-color="#ffe873"/>
-    </linearGradient>
-    <linearGradient id="barMuted" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#52373a"/>
-      <stop offset="100%" stop-color="#7c4248"/>
-    </linearGradient>
-  </defs>
+BLOOD_VERSION = "0.0.19"  # Not recorded in bench-results.json.
 
-  <!-- Outer card -->
-  <rect x="8" y="8" width="1424" height="864" rx="22" fill="url(#bgGrad)" stroke="#3e3e44" stroke-width="2"/>
+WIDTH, HEIGHT = 1400, 900
+MARGIN = 48
+GUTTER = 64
+COL_W = (WIDTH - 2 * MARGIN - GUTTER) / 2
+COL_2 = MARGIN + COL_W + GUTTER
 
-  <!-- Header -->
-  <text x="52" y="68" class="sans" font-size="34" font-weight="700" fill="#e4e4ef">
-    Walker + Elephant <tspan fill="#7c8796" font-weight="400">vs</tspan> <tspan fill="#ffdd33">bloodwalker</tspan>
-  </text>
-  <text x="52" y="98" class="sans" font-size="16" fill="#95a99f">
-    Same Arch Linux + Wayland + Niri machine (AMD Zen 2) · Real package sizes and release benchmarks
-  </text>
+# GitHub Primer light tokens.
+SURFACE, BORDER, GRID, BASELINE = "#ffffff", "#d0d7de", "#eaeef2", "#afb8c1"
+INK, MUTED = "#1f2328", "#57606a"
+WALKER, BLOODWALKER, BLOODWALKER_T3 = "#8c959f", "#0969da", "#54aeff"
 
-  <!-- Top-right pill -->
-  <rect x="974" y="42" width="414" height="40" rx="10" fill="#252529" stroke="#50505a" stroke-width="1.5"/>
-  <circle cx="998" cy="62" r="5" fill="#ffdd33"/>
-  <text x="1014" y="67" class="mono" font-size="14" font-weight="600" fill="#e4e4ef">Blood v0.0.19 · 0 std.Unsafe · 180 tests</text>
+BAR_H, BAR_GAP = 18, 4
 
-  <!-- Divider -->
-  <line x1="52" y1="122" x2="1388" y2="122" stroke="#2c2c32" stroke-width="1.5"/>
+svg: list[str] = []
 
-  <!-- Section 1: Installed Disk Footprint -->
-  <text x="52" y="158" class="sans" font-size="14" font-weight="700" fill="#ffdd33" letter-spacing="1.2">INSTALLED FOOTPRINT ON DISK</text>
-  <text x="1388" y="158" text-anchor="end" class="mono" font-size="14" font-weight="700" fill="#ffdd33">71x smaller</text>
 
-  <!-- Bar 1: Walker + Elephant -->
-  <rect x="52" y="174" width="1336" height="68" rx="12" fill="#202024" stroke="#303038" stroke-width="1"/>
-  <text x="72" y="201" class="sans" font-size="16" font-weight="600" fill="#e4e4ef">Walker + Elephant</text>
-  <text x="234" y="201" class="mono" font-size="13" fill="#95a99f">walker (6.9 MiB) + elephant-bin &amp; 9 Go plugins (239.2 MiB)</text>
-  <text x="1368" y="201" text-anchor="end" class="mono" font-size="18" font-weight="700" fill="#f43841">246.1 MiB</text>
-  <rect x="72" y="214" width="1296" height="14" rx="7" fill="#2b2b31"/>
-  <rect x="72" y="214" width="1296" height="14" rx="7" fill="url(#barMuted)"/>
-  <rect x="1360" y="214" width="8" height="14" rx="4" fill="#f43841"/>
+def text(x, y, content, size=16, fill=INK, weight=400, anchor="start", mono=False):
+    """Text with a surface-colored halo, so gridlines never run through glyphs."""
+    family = "Noto Sans Mono" if mono else "Noto Sans"
+    svg.append(
+        f'<text x="{x:.1f}" y="{y:.1f}" font-family="{family}" font-size="{size}" '
+        f'font-weight="{weight}" fill="{fill}" text-anchor="{anchor}" '
+        f'stroke="{SURFACE}" stroke-width="6" stroke-linejoin="round" paint-order="stroke">{content}</text>'
+    )
 
-  <!-- Bar 2: bloodwalker -->
-  <rect x="52" y="252" width="1336" height="68" rx="12" fill="#22211b" stroke="#665a24" stroke-width="1.5"/>
-  <text x="72" y="279" class="sans" font-size="16" font-weight="700" fill="#ffdd33">bloodwalker</text>
-  <text x="190" y="279" class="mono" font-size="13" fill="#c7d0cc">bloodwalker (0.36 MB) + bloodwalkerd (1.4 MB) + bloodwalker-tool (1.7 MB)</text>
-  <text x="1368" y="279" text-anchor="end" class="mono" font-size="18" font-weight="700" fill="#ffdd33">3.5 MB</text>
-  <rect x="72" y="292" width="1296" height="14" rx="7" fill="#2b2b31"/>
-  <!-- Proportional width: 3.5 / 246.1 * 1296 = 18.4 px -->
-  <rect x="72" y="292" width="20" height="14" rx="7" fill="url(#barYellow)"/>
 
-  <!-- Section 2: Architecture & Stack Diff -->
-  <text x="52" y="360" class="sans" font-size="14" font-weight="700" fill="#ffdd33" letter-spacing="1.2">STACK &amp; ARCHITECTURE COMPARISON</text>
+def line(x1, y1, x2, y2, color=GRID):
+    svg.append(
+        f'<path d="M{x1:.1f} {y1:.1f}L{x2:.1f} {y2:.1f}" stroke="{color}" '
+        'stroke-width="1" shape-rendering="crispEdges"/>'
+    )
 
-  <!-- Left Card: Walker + Elephant -->
-  <rect x="52" y="376" width="654" height="252" rx="14" fill="#202024" stroke="#34343c" stroke-width="1.5"/>
-  <text x="76" y="410" class="sans" font-size="20" font-weight="700" fill="#c8cdd8">Walker + Elephant</text>
-  <text x="682" y="410" text-anchor="end" class="mono" font-size="13" fill="#8b929e">11 packages · GTK4 + Go</text>
-  <line x1="76" y1="424" x2="682" y2="424" stroke="#2f2f37" stroke-width="1"/>
 
-  <text x="76" y="454" class="sans" font-size="13" font-weight="700" fill="#8b929e">WAYLAND &amp; UI</text>
-  <text x="220" y="454" class="sans" font-size="15" fill="#d8dce6">GTK4, gtk4-layer-shell, Pango, Cairo, GLib</text>
+def bar(x, y, width, color):
+    """Bar with a square baseline end and a rounded data end."""
+    width = max(width, 1.5)
+    r = min(3, width / 2)
+    svg.append(
+        f'<path d="M{x:.1f} {y:.1f}h{width - r:.2f}a{r:.2f} {r:.2f} 0 0 1 {r:.2f} {r:.2f}'
+        f'v{BAR_H - 2 * r:.2f}a{r:.2f} {r:.2f} 0 0 1 {-r:.2f} {r:.2f}h{-(width - r):.2f}z" '
+        f'fill="{color}"/>'
+    )
 
-  <text x="76" y="490" class="sans" font-size="13" font-weight="700" fill="#8b929e">BACKEND</text>
-  <text x="220" y="490" class="sans" font-size="15" fill="#d8dce6">Separate Go daemon + 9 plugin binaries</text>
 
-  <text x="76" y="526" class="sans" font-size="13" font-weight="700" fill="#8b929e">CLIENT LIBS</text>
-  <text x="220" y="526" class="sans" font-size="15" fill="#d8dce6">Full GTK4 / GApplication shared library tree</text>
+def ratio(old, new, word):
+    value = old / new
+    shown = f"{value:.0f}" if abs(value - round(value)) < 0.005 else f"{value:.1f}"
+    return f"{shown}× {word}"
 
-  <text x="76" y="562" class="sans" font-size="13" font-weight="700" fill="#8b929e">T3 CODE</text>
-  <text x="220" y="562" class="sans" font-size="15" fill="#9ea6b2">No native thread index or deep-link focus</text>
 
-  <text x="76" y="598" class="sans" font-size="13" font-weight="700" fill="#8b929e">CLIPBOARD</text>
-  <text x="220" y="598" class="sans" font-size="15" fill="#d8dce6">External elephant-clipboard plugin (.gob)</text>
+def panel_title(x, y, width, title, note):
+    text(x, y, escape(title), 20, weight=700)
+    text(x + width, y, escape(note), 15, MUTED, anchor="end")
+    line(x, y + 14, x + width, y + 14, BORDER)
 
-  <!-- Right Card: bloodwalker -->
-  <rect x="734" y="376" width="654" height="252" rx="14" fill="#22211c" stroke="#ffdd33" stroke-width="1.5"/>
-  <text x="758" y="410" class="sans" font-size="20" font-weight="700" fill="#ffdd33">bloodwalker</text>
-  <text x="1364" y="410" text-anchor="end" class="mono" font-size="13" fill="#ffdd33">Pure Blood + minimal C FFI</text>
-  <line x1="758" y1="424" x2="1364" y2="424" stroke="#474124" stroke-width="1"/>
 
-  <text x="758" y="454" class="sans" font-size="13" font-weight="700" fill="#b8a856">WAYLAND &amp; UI</text>
-  <text x="902" y="454" class="sans" font-size="15" fill="#f0f0f5">Custom Blood wire protocol + 2D SDF + FreeType</text>
+def metric(x, y, width, label, callout, bars, scale):
+    """One labelled group. bars = [(value, color, value text, muted note)]."""
+    text(x, y, escape(label), 16, weight=500)
+    text(x + width, y, escape(callout), 16, weight=700, anchor="end")
+    for i, (value, color, shown, note) in enumerate(bars):
+        top = y + 10 + i * (BAR_H + BAR_GAP)
+        length = value * scale
+        bar(x, top, length, color)
+        suffix = f'<tspan dx="10" font-size="14" fill="{MUTED}">{escape(note)}</tspan>' if note else ""
+        text(x + max(length, 1.5) + 8, top + 14.5, escape(shown) + suffix, 16, mono=True)
+    line(x, y + 7, x, y + 13 + len(bars) * (BAR_H + BAR_GAP) - BAR_GAP, BASELINE)
 
-  <text x="758" y="490" class="sans" font-size="13" font-weight="700" fill="#b8a856">BACKEND</text>
-  <text x="902" y="490" class="sans" font-size="15" fill="#f0f0f5">One hot daemon (bloodwalkerd) + async worker</text>
 
-  <text x="758" y="526" class="sans" font-size="13" font-weight="700" fill="#b8a856">CLIENT LIBS</text>
-  <text x="902" y="526" class="mono" font-size="14" font-weight="600" fill="#ffdd33">libc.so.6 only <tspan class="sans" font-weight="400" fill="#f0f0f5">(1.8 ms toggle CLI)</tspan></text>
+def axis(x, top, bottom, ticks, scale, unit):
+    for tick in ticks:
+        px = x + tick * scale
+        if tick:
+            line(px, top, px, bottom)
+        shown = f"{tick} {unit}" if tick == ticks[-1] else str(tick)
+        text(px, bottom + 18, shown, 14, MUTED, anchor="middle" if tick else "start", mono=True)
 
-  <text x="758" y="562" class="sans" font-size="13" font-weight="700" fill="#b8a856">T3 CODE</text>
-  <text x="902" y="562" class="sans" font-size="15" fill="#f0f0f5">RO SQLite WAL + authorizer + Niri window focus</text>
 
-  <text x="758" y="598" class="sans" font-size="13" font-weight="700" fill="#b8a856">CLIPBOARD</text>
-  <text x="902" y="598" class="sans" font-size="15" fill="#f0f0f5">Built-in Mod+V (text, PNG thumbs, pin, delete)</text>
+def render(d) -> str:
+    walker, blood, blood_t3 = d["walker_cairo"], d["bloodwalker_parity"], d["bloodwalker_with_t3"]
+    static, meta = d["static"], d["meta"]
+    mib = lambda kib: kib / 1024
 
-  <!-- Section 3: Measured bloodwalker Performance -->
-  <text x="52" y="668" class="sans" font-size="14" font-weight="700" fill="#ffdd33" letter-spacing="1.2">MEASURED BLOODWALKER PERFORMANCE (RELEASE BUILD)</text>
+    # Header and legend.
+    text(MARGIN, 66, "bloodwalker vs Walker + Elephant", 32, weight=700)
+    text(
+        MARGIN, 97,
+        "External Wayland wire &amp; /proc/smaps_rollup benchmark · Niri 26.04 · "
+        "AMD Ryzen 5 4600H · 4-provider parity",
+        17, MUTED,
+    )
+    x = MARGIN
+    for color, name, advance in (
+        (WALKER, "Walker + Elephant", 186),
+        (BLOODWALKER, "bloodwalker", 143),
+        (BLOODWALKER_T3, "bloodwalker + 992 T3 Code threads indexed", 0),
+    ):
+        svg.append(f'<rect x="{x}" y="122" width="14" height="14" rx="3" fill="{color}"/>')
+        text(x + 22, 134.5, escape(name), 16)
+        x += advance
 
-  <!-- 5 Metric Tiles: total width 1336, 4 gaps of 16 -> each tile width = (1336 - 64)/5 = 254.4 -->
-  <!-- Tile 1 -->
-  <rect x="52" y="684" width="254" height="128" rx="12" fill="#202024" stroke="#383842" stroke-width="1.2"/>
-  <text x="72" y="712" class="sans" font-size="13" font-weight="600" fill="#96a6c8">WARM OPEN → COMMIT</text>
-  <text x="72" y="756" class="mono" font-size="34" font-weight="700" fill="#ffdd33">2.91 ms</text>
-  <text x="72" y="780" class="mono" font-size="12" fill="#e4e4ef">4.05 ms live on Niri</text>
-  <text x="72" y="798" class="sans" font-size="12" fill="#95a99f">p50 · 6.32 ms to presentation</text>
+    # Latency.
+    top = 186
+    panel_title(MARGIN, top, COL_W, "Latency", "p50, ms · lower is better")
+    first, pitch = top + 46, 82
+    scale = 430 / 300
+    axis(MARGIN, top + 14, first + 4 * pitch - 8, (0, 100, 200, 300), scale, "ms")
+    for i, (label, key) in enumerate((
+        ("Warm open → Wayland commit", "wire_warm_open_to_commit_ms"),
+        ("Keystroke → Wayland commit", "wire_keystroke_to_commit_ms"),
+        ("Toggle CLI wall time", "cli_toggle_open_ms"),
+        ("Cold start → first commit", "cold_start_ms"),
+    )):
+        old, new = walker[key], blood[key]
+        metric(
+            MARGIN, first + i * pitch, COL_W, label, ratio(old["p50"], new["p50"], "faster"),
+            [
+                (s["p50"], color, f'{s["p50"]:.1f} ms', f'p95 {s["p95"]:.1f}')
+                for s, color in ((old, WALKER), (new, BLOODWALKER))
+            ],
+            scale,
+        )
 
-  <!-- Tile 2 -->
-  <rect x="322" y="684" width="254" height="128" rx="12" fill="#202024" stroke="#383842" stroke-width="1.2"/>
-  <text x="342" y="712" class="sans" font-size="13" font-weight="600" fill="#96a6c8">KEYSTROKE → COMMIT</text>
-  <text x="342" y="756" class="mono" font-size="34" font-weight="700" fill="#ffdd33">0.99 ms</text>
-  <text x="342" y="780" class="mono" font-size="12" fill="#e4e4ef">1.32 ms @ 1.5x HiDPI</text>
-  <text x="342" y="798" class="sans" font-size="12" fill="#95a99f">p50 · 120 Hz ready (&lt; 8 ms)</text>
+    # Memory: three bars per group, so three groups fill the same height as four pairs.
+    panel_title(COL_2, top, COL_W, "Idle memory after 30 open/close cycles", "MiB · lower is better")
+    pitch_mem = 4 * pitch / 3
+    scale = 500 / 160
+    axis(COL_2, top + 14, first + 4 * pitch - 8, (0, 40, 80, 120, 160), scale, "MiB")
+    for i, (label, key) in enumerate((
+        ("RSS", "rss_kib"), ("PSS", "pss_kib"), ("Private dirty", "private_dirty_kib"),
+    )):
+        old, new, t3 = (mib(run["mem_idle_after"][key]) for run in (walker, blood, blood_t3))
+        metric(
+            COL_2, first + i * pitch_mem, COL_W, label, ratio(old, new, "less"),
+            [
+                (value, color, f"{value:.1f} MiB", "")
+                for value, color in ((old, WALKER), (new, BLOODWALKER), (t3, BLOODWALKER_T3))
+            ],
+            scale,
+        )
 
-  <!-- Tile 3 -->
-  <rect x="592" y="684" width="254" height="128" rx="12" fill="#202024" stroke="#383842" stroke-width="1.2"/>
-  <text x="612" y="712" class="sans" font-size="13" font-weight="600" fill="#96a6c8">UI SOFTWARE DRAW</text>
-  <text x="612" y="756" class="mono" font-size="34" font-weight="700" fill="#ffdd33">0.26 ms</text>
-  <text x="612" y="780" class="mono" font-size="12" fill="#e4e4ef">0.54 ms @ 1020×720</text>
-  <text x="612" y="798" class="sans" font-size="12" fill="#95a99f">Pure Blood SDF + glyph atlas</text>
+    # Footprint: mixed units, so each metric gets its own scale and no axis.
+    top = 632
+    full = WIDTH - 2 * MARGIN
+    panel_title(MARGIN, top, full, "Footprint and dependencies",
+                "each metric on its own scale · lower is better")
+    gap = 56
+    width = (full - 2 * gap) / 3
+    disk_old = static["walker_elephant_4_providers_bytes"] / 2**20
+    disk_new = static["bloodwalker_3_binaries_bytes"] / 2**20
+    libs_old, libs_new = static["walker_ldd_count"], static["bloodwalker_cli_ldd_count"]
+    threads_old, threads_new = (run["mem_idle_after"]["threads"] for run in (walker, blood))
+    groups = (
+        ("Disk size", "smaller", disk_old, disk_new, "{:.1f} MiB",
+         "4 matching providers vs 3 binaries"),
+        ("Client shared libraries (ldd)", "fewer", libs_old, libs_new, "{:d}",
+         f'CLI needs libc.so.6 only; bloodwalkerd lists {static["bloodwalkerd_ldd_count"]}'),
+        ("Idle threads", "fewer", threads_old, threads_new, "{:d}",
+         "All processes, after use"),
+    )
+    for i, (label, word, old, new, fmt, note) in enumerate(groups):
+        x = MARGIN + i * (width + gap)
+        metric(
+            x, top + 46, width, label, ratio(old, new, word),
+            [(old, WALKER, fmt.format(old), ""), (new, BLOODWALKER, fmt.format(new), "")],
+            (width - 104) / old,
+        )
+        text(x, top + 122, escape(note), 15, MUTED)
 
-  <!-- Tile 4 -->
-  <rect x="862" y="684" width="254" height="128" rx="12" fill="#202024" stroke="#383842" stroke-width="1.2"/>
-  <text x="882" y="712" class="sans" font-size="13" font-weight="600" fill="#96a6c8">10K FUZZY SEARCH</text>
-  <text x="882" y="756" class="mono" font-size="34" font-weight="700" fill="#ffdd33">0.17 ms</text>
-  <text x="882" y="780" class="mono" font-size="12" fill="#e4e4ef">0.43 ms p99 · 0 allocs</text>
-  <text x="882" y="798" class="sans" font-size="12" fill="#95a99f">blood_fff SIMD + UTF-8 fold</text>
+    # Methodology.
+    line(MARGIN, 788, WIDTH - MARGIN, 788)
+    elephant = meta["elephant_version"].split()[0]
+    for i, row in enumerate((
+        f'Walker {meta["walker_version"]} (GTK4/Cairo) + Elephant {elephant} (desktopapplications, '
+        f"clipboard, calc, windows) vs bloodwalker (Blood {BLOOD_VERSION}).",
+        f'Measured externally via Wayland wire proxy ({meta["trials_warm"]} warm cycles, '
+        f'{meta["keystrokes_measured"]} keystrokes, {meta["trials_cold"]} cold starts) on isolated Niri 26.04.',
+        "Both launchers use CPU rendering (Xvfb, no GPU). Method and raw data: docs/BENCHMARKS.md, "
+        "docs/bench-results.json",
+    )):
+        text(MARGIN, 814 + i * 23, escape(row), 15, MUTED)
 
-  <!-- Tile 5 -->
-  <rect x="1132" y="684" width="256" height="128" rx="12" fill="#202024" stroke="#383842" stroke-width="1.2"/>
-  <text x="1152" y="712" class="sans" font-size="13" font-weight="600" fill="#96a6c8">IDLE DAEMON MEMORY</text>
-  <text x="1152" y="756" class="mono" font-size="34" font-weight="700" fill="#ffdd33">16.8 MiB</text>
-  <text x="1152" y="780" class="mono" font-size="12" fill="#e4e4ef">10.0 MiB PSS · 5.9 dirty</text>
-  <text x="1152" y="798" class="sans" font-size="12" fill="#95a99f">Hot index: 1.2k+ entries</text>
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{HEIGHT}">'
+        f'<rect x="0.5" y="0.5" width="{WIDTH - 1}" height="{HEIGHT - 1}" rx="6" '
+        f'fill="{SURFACE}" stroke="{BORDER}"/>' + "\n".join(svg) + "</svg>"
+    )
 
-  <!-- Footer -->
-  <text x="52" y="848" class="sans" font-size="12.5" fill="#7c858f">
-    Disk footprint comes directly from pacman removal of walker + 10 elephant-*-bin packages vs compiled bloodwalker release binaries.
-  </text>
-  <text x="1388" y="848" text-anchor="end" class="mono" font-size="12.5" fill="#7c858f">
-    github.com/fgonzalezurriola/bloodwalker
-  </text>
-</svg>
-'''
 
 def main() -> None:
+    document = render(json.loads(DATA.read_text(encoding="utf-8")))
     OUT.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(suffix=".svg", mode="w", encoding="utf-8", delete=True) as f:
-        f.write(SVG)
-        f.flush()
-        subprocess.run(
-            ["rsvg-convert", "-w", "1440", "-h", "880", "-o", str(OUT), f.name],
-            check=True,
-        )
-    print(f"Wrote {OUT} ({OUT.stat().st_size} bytes)")
+    subprocess.run(["rsvg-convert", "-o", str(OUT)], input=document.encode(), check=True)
+    OUT.chmod(0o644)
+    print(f"Wrote {OUT} ({WIDTH}x{HEIGHT}, {OUT.stat().st_size} bytes)")
+
 
 if __name__ == "__main__":
     main()

@@ -2,7 +2,7 @@
 
 A Wayland application launcher, clipboard manager, and command palette for Linux and [Niri](https://github.com/YaLTeR/niri), written from scratch in [Blood](https://blood-lang.org) (`v0.0.19`).
 
-It replaces a GTK4/Go Walker + Elephant setup (`246 MiB` across 11 packages) with three compiled binaries (`3.5 MB` total), a pure-Blood Wayland wire protocol client, a SIMD fuzzy matcher, a 2D SDF software renderer, and native read-only integration with [T3 Code](https://t3.codes).
+It replaces a GTK4/Go Walker + Elephant setup (`126.6 MiB` for the 4 matching providers; `246.1 MiB` across the full 11-package Arch install) with three compiled binaries (`3.36 MiB` total), a pure-Blood Wayland wire protocol client, a SIMD fuzzy matcher, a 2D SDF software renderer, and native read-only integration with [T3 Code](https://t3.codes).
 
 ![Walker + Elephant vs bloodwalker](docs/assets/walker-vs-bloodwalker.png)
 
@@ -44,17 +44,22 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for protocol state machines, FFI lifetime
 
 ## Benchmarks
 
-Measured with release binaries on Linux (AMD Zen 2, Wayland, Niri) with 125 apps, 988 T3 threads, 105 clipboard items, and 6 system actions:
+Head-to-head on AMD Ryzen 5 4600H (Linux `7.4.0-6-cachyos`), isolated `niri 26.04` (`Xvfb 1920×1080`), measured externally through a transparent Wayland wire proxy (`30` warm cycles, `38` wire-injected keystrokes, `5` cold starts) and `/proc/<pid>/smaps_rollup`. Elephant `2.22.1` loads only the **4 matching providers** (`desktopapplications`, `clipboard`, `calc`, `windows`) against clean D-Bus (`NO_AT_BRIDGE=1`, `GTK_A11Y=none`, `GSK_RENDERER=cairo`). Full methodology and raw data are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [docs/bench-results.json](docs/bench-results.json).
 
-| Benchmark | Result |
-|---|---|
-| `bloodwalker toggle` (thin CLI process) | `1.8 ms` p50 |
-| Warm open → Wayland commit (1× mock / live Niri) | `2.91 ms` p50 / `4.05 ms` live |
-| Warm open → presentation (1× 120 Hz mock) | `6.32 ms` p50 / `7.09 ms` p95 |
-| Keystroke → commit (1× / 1.5× HiDPI) | `0.99 ms` p50 / `1.32 ms` p50 |
-| Warm software UI draw (680×480 / 1020×720) | `0.26 ms` / `0.54 ms` |
-| `blood_fff` search on 10,000 items | `0.17 ms` p50 / `0.43 ms` p99 (`0` warm allocs) |
-| `bloodwalkerd` idle memory after use | `16.8 MiB` RSS (`10.0 MiB` PSS, `5.9 MiB` Private_Dirty) |
+| Metric | Walker 2.17.2 + Elephant 2.22.1 (4 providers) | bloodwalker (4-provider parity) | bloodwalker (+992 T3 threads) | Ratio (parity) |
+|---|---:|---:|---:|---:|
+| Warm open → Wayland commit (p50 / p95) | 78.80 ms / 95.23 ms | **7.20 ms** / 8.08 ms | **7.47 ms** / 8.93 ms | **10.9× faster** |
+| Keystroke → Wayland commit (p50 / p95) | 26.00 ms / 38.60 ms | **1.12 ms** / 1.30 ms | **1.01 ms** / 1.41 ms | **23.2× faster** |
+| Toggle CLI wall time (p50 / p95) | 52.24 ms / 68.82 ms | **1.75 ms** / 2.11 ms | **1.88 ms** / 2.11 ms | **29.8× faster** |
+| Cold start → first commit (p50) | 280.81 ms | **60.47 ms** | **52.18 ms** | **4.6× faster** |
+| Idle RSS after use | 158.3 MiB | **12.3 MiB** | **17.8 MiB** | **12.9× less** |
+| Idle PSS after use | 125.9 MiB | **4.6 MiB** | **9.2 MiB** | **27.6× less** |
+| Idle Private_Dirty after use | 108.2 MiB | **2.7 MiB** | **7.1 MiB** | **40.2× less** |
+| Idle threads / open FDs | 35 / 26 | **4 / 10** | **4 / 13** | **8.8× fewer threads** |
+| Disk size (4 matching providers) | 126.6 MiB | **3.36 MiB** | **3.36 MiB** | **37.7× smaller** |
+| Client shared libraries (`ldd`) | 144 | **3** (`libc.so.6` only) | **3** (`libc.so.6` only) | **48× fewer** |
+
+Standalone `blood_fff` search on 10,000 synthetic items (`bloodwalker-tool bench --items 10000 --iters 200`): `0.17 ms` p50 / `0.45 ms` p99, `0` warm allocations, `4.54 ms` index build. On a live GPU-accelerated Niri desktop, `bloodwalker` measures `4.05 ms` warm open-to-commit.
 
 ## Requirements
 
